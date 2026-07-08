@@ -343,6 +343,90 @@ def _warm_fused_sigmoid_gating_delta_rule_update_kernel(
     )
 
 
+def _warm_aiter_flat_gdn_decode_kernel(
+    device: torch.device, config: _QwenGDNWarmupConfig
+) -> None:
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not rocm_aiter_ops.are_gdn_triton_kernels_available():
+        return
+
+    try:
+        from aiter.ops.triton.causal_conv1d_update_single_token import (
+            fused_reshape_causal_conv1d_update_single_token,
+        )
+        from aiter.ops.triton.gated_delta_net.fused_rearrange_sigmoid_gdr import (
+            fused_rearrange_sigmoid_gated_delta_rule,
+        )
+    except (ImportError, ModuleNotFoundError):
+        return
+
+    batch = 1
+    state_len = config.conv_kernel_size - 1
+    qkvz_dim = config.conv_dim + config.hv * config.v
+    qkvz = torch.empty((batch, qkvz_dim), dtype=config.conv_dtype, device=device)
+    ba = torch.empty((batch, 2 * config.hv), dtype=config.conv_dtype, device=device)
+    z_out = torch.empty(
+        (batch, config.hv, config.v), dtype=config.conv_dtype, device=device
+    )
+    core_attn_out = torch.empty_like(z_out)
+
+    conv_state_storage = torch.empty(
+        (2, state_len, config.conv_dim), dtype=config.conv_dtype, device=device
+    )
+    conv_state = conv_state_storage.transpose(-1, -2)
+    conv_weight = torch.empty(
+        (config.conv_dim, config.conv_kernel_size),
+        dtype=config.conv_dtype,
+        device=device,
+    )
+    state_indices = torch.ones((batch,), dtype=torch.int32, device=device)
+
+    qkv, b, a = fused_reshape_causal_conv1d_update_single_token(
+        qkvz,
+        batch,
+        config.h,
+        config.hv,
+        config.k,
+        config.v,
+        ba,
+        z_out,
+        core_attn_out,
+        conv_state,
+        conv_weight,
+        None,
+        "silu",
+        conv_state_indices=state_indices,
+        validate_data=True,
+        qkvz_layout="flat",
+    )
+
+    state = torch.empty_strided(
+        (2, config.hv, config.v, config.k),
+        (config.state_stride_token, config.v * config.k, config.k, 1),
+        dtype=config.state_dtype,
+        device=device,
+    )
+    cu_seqlens = torch.tensor([0, batch], dtype=torch.int32, device=device)
+    fused_rearrange_sigmoid_gated_delta_rule(
+        A_log=config.a_log,
+        a=a,
+        b=b,
+        dt_bias=config.dt_bias,
+        qkv=qkv,
+        key_dim=config.h * config.k,
+        value_dim=config.hv * config.v,
+        head_k_dim=config.k,
+        head_v_dim=config.v,
+        initial_state=state,
+        inplace_final_state=True,
+        cu_seqlens=cu_seqlens,
+        ssm_state_indices=state_indices,
+        use_qk_l2norm_in_kernel=True,
+        core_attn_out=core_attn_out.reshape(-1),
+    )
+
+
 def _synchronize_device(device: torch.device) -> None:
     if device.type == "cuda":
         torch.accelerator.synchronize(device)
@@ -391,4 +475,5 @@ def qwen_triton_warmup(
     _warm_causal_conv1d_fwd_kernel(device, gdn_config)
     _warm_fused_post_conv_kernel(device, gdn_config)
     _warm_fused_sigmoid_gating_delta_rule_update_kernel(device, gdn_config)
+    _warm_aiter_flat_gdn_decode_kernel(device, gdn_config)
     _synchronize_device(device)

@@ -427,13 +427,21 @@ def _get_backend_priorities(
             ]
 
     backends = []
+    if (
+        rocm_aiter_ops.is_triton_unified_attn_enabled()
+        and is_aiter_found_and_supported()
+    ):
+        backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
     # ROCM_ATTN uses (2, num_blocks, ...) KV cache layout which is
     # incompatible with KV connectors that require blocks-first layout.
     if not use_kv_connector:
         backends.append(AttentionBackendEnum.ROCM_ATTN)
     if rocm_aiter_ops.is_mha_enabled():
         backends.append(AttentionBackendEnum.ROCM_AITER_FA)
-    if is_aiter_found_and_supported():
+    if (
+        not rocm_aiter_ops.is_triton_unified_attn_enabled()
+        and is_aiter_found_and_supported()
+    ):
         backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
     backends.append(AttentionBackendEnum.TRITON_ATTN)
     backends.append(AttentionBackendEnum.TURBOQUANT)
@@ -643,7 +651,7 @@ class RocmPlatform(Platform):
 
         from vllm._aiter_ops import rocm_aiter_ops
 
-        if rocm_aiter_ops.is_enabled() and on_gfx9():
+        if rocm_aiter_ops.is_mha_enabled() and (on_gfx9() or on_gfx12x()):
             logger.info_once("Using AITER Flash Attention backend for ViT model.")
             return AttentionBackendEnum.ROCM_AITER_FA
 

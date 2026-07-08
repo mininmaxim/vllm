@@ -3,6 +3,9 @@
 """Inference-only Qwen3-Next/Qwen3.5 model."""
 
 import functools
+import importlib.util
+import os
+from pathlib import Path
 from typing import Literal
 
 import torch
@@ -81,6 +84,81 @@ if GDN_AITER_TRITON_AVAILABLE:
     )
 
 logger = init_logger(__name__)
+
+
+_LOGGED_R9700_DT_BIAS_LAYOUTS: set[tuple] = set()
+
+
+def _log_r9700_dt_bias_layout(dt_bias: torch.Tensor) -> None:
+    key = (
+        dt_bias.dtype,
+        tuple(dt_bias.shape),
+        dt_bias.stride(),
+        str(dt_bias.device),
+        dt_bias.numel(),
+    )
+    if key in _LOGGED_R9700_DT_BIAS_LAYOUTS:
+        return
+    _LOGGED_R9700_DT_BIAS_LAYOUTS.add(key)
+    logger.info(
+        "r9700_gdn.flat_gdn_decode dt_bias metadata: "
+        "dtype=%s shape=%s stride=%s device=%s numel=%s",
+        dt_bias.dtype,
+        tuple(dt_bias.shape),
+        dt_bias.stride(),
+        dt_bias.device,
+        dt_bias.numel(),
+    )
+
+
+@functools.cache
+def _load_r9700_gdn_extension() -> bool:
+    lib_path = os.environ.get("R9700_GDN_KERNEL_LIB")
+    kernel_dir = os.environ.get("ESDMAX_FP8_KERNEL_DIR")
+    candidates: list[Path] = []
+    if lib_path:
+        candidates.append(Path(lib_path))
+    if kernel_dir:
+        candidates.extend(sorted(Path(kernel_dir).glob("r9700_fp8_gfx1201*.so")))
+    candidates.extend(
+        sorted(Path("/opt/ai/tests/kernels/gfx1201").glob("r9700_fp8_gfx1201*.so"))
+    )
+
+    for candidate in candidates:
+        if not candidate.exists():
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "r9700_fp8_gfx1201", candidate
+            )
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            stat = candidate.stat()
+            logger.info_once(
+                "Loaded r9700_gdn extension from %s mtime_ns=%s size=%s",
+                candidate,
+                stat.st_mtime_ns,
+                stat.st_size,
+            )
+            return True
+        except Exception as exc:
+            logger.warning_once(
+                "Failed to load r9700_gdn extension from %s: %s", candidate, exc
+            )
+    return False
+
+
+@functools.cache
+def _get_r9700_flat_gdn_decode_op():
+    if not _load_r9700_gdn_extension():
+        return None
+    try:
+        return torch.ops.r9700_gdn.flat_gdn_decode
+    except AttributeError:
+        logger.warning_once("r9700_gdn.flat_gdn_decode op is unavailable")
+        return None
 
 
 # TODO(arpera): remove ``_is_libs_cu13_install_intact`` and its caller in
@@ -1227,22 +1305,31 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         attn_metadata = attn_metadata_raw[self.prefix]  # type: ignore[index]
         assert isinstance(attn_metadata, GDNAttentionMetadata)
 
-        # The AITER fused reshape/conv kernel expects Qwen3-Next's interleaved
-        # GQA layout. Qwen3.5 uses a non-interleaved q/k/v/z layout and must use
-        # the generic path below to split/rearrange inputs correctly.
         if (
-            self.gqa_interleaved_layout
-            and attn_metadata.spec_sequence_masks is None
+            attn_metadata.spec_sequence_masks is None
             and attn_metadata.num_prefills == 0
             and attn_metadata.num_decodes > 0
         ):
-            return self._forward_core_decode_aiter(
-                qkvz=qkvz,
-                ba=ba,
-                z_out=z_out,
-                core_attn_out=core_attn_out,
-                attn_metadata=attn_metadata,
-            )
+            try:
+                self._forward_core_decode_aiter(
+                    qkvz=qkvz,
+                    ba=ba,
+                    z_out=z_out,
+                    core_attn_out=core_attn_out,
+                    attn_metadata=attn_metadata,
+                )
+                if not self.gqa_interleaved_layout:
+                    logger.info_once(
+                        "Using AITER fused GDN decode path for Qwen3.6 "
+                        "non-interleaved layout."
+                    )
+                return
+            except (AssertionError, NotImplementedError, RuntimeError, ValueError) as e:
+                logger.warning_once(
+                    "AITER fused GDN decode path rejected layout/shape: %s. "
+                    "Falling back to Triton GDN decode.",
+                    e,
+                )
 
         core_attn_out.zero_()
         num_tokens_all = qkvz.shape[0]
@@ -1600,6 +1687,67 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
 
+        if not self.gqa_interleaved_layout:
+            op = _get_r9700_flat_gdn_decode_op()
+            if op is not None:
+                num_actual_tokens = attn_metadata.num_actual_tokens
+                local_num_k_heads = self.num_k_heads // self.tp_size
+                local_num_v_heads = self.num_v_heads // self.tp_size
+                state_indices = non_spec_state_indices_tensor[:num_actual_tokens]
+                if (
+                    num_actual_tokens == 1
+                    and local_num_k_heads == 8
+                    and local_num_v_heads == 24
+                    and self.head_k_dim == 128
+                    and self.head_v_dim == 128
+                    and state_indices.dtype == torch.int32
+                ):
+                    try:
+                        _log_r9700_dt_bias_layout(self.dt_bias)
+                        op(
+                            qkvz,
+                            ba,
+                            z_out,
+                            core_attn_out,
+                            conv_state,
+                            conv_weights,
+                            ssm_state,
+                            self.A_log,
+                            self.dt_bias,
+                            state_indices,
+                            num_actual_tokens,
+                            local_num_k_heads,
+                            local_num_v_heads,
+                            self.head_k_dim,
+                            self.head_v_dim,
+                        )
+                        logger.info_once(
+                            "Using native r9700_gdn.flat_gdn_decode for "
+                            "Qwen3.6 non-interleaved decode."
+                        )
+                        return
+                    except (
+                        AssertionError,
+                        NotImplementedError,
+                        RuntimeError,
+                        ValueError,
+                    ) as exc:
+                        logger.warning_once(
+                            "r9700_gdn.flat_gdn_decode fallback: %s", exc
+                        )
+                else:
+                    logger.warning_once(
+                        "r9700_gdn.flat_gdn_decode unsupported prototype "
+                        "shape: tokens=%s,H=%s,HV=%s,K=%s,V=%s,"
+                        "state_indices_dtype=%s",
+                        num_actual_tokens,
+                        local_num_k_heads,
+                        local_num_v_heads,
+                        self.head_k_dim,
+                        self.head_v_dim,
+                        state_indices.dtype,
+                    )
+
         mixed_qkv_non_spec, b, a = (
             gdn_aiter_fused_reshape_causal_conv1d_update_single_token(
                 qkvz,
@@ -1619,6 +1767,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     : attn_metadata.num_actual_tokens
                 ],
                 validate_data=True,
+                qkvz_layout=(
+                    "interleaved" if self.gqa_interleaved_layout else "flat"
+                ),
             )
         )
 

@@ -67,6 +67,24 @@ def flashinfer_sampler_supported() -> bool:
     return False
 
 
+def aiter_sampler_supported() -> bool:
+    if not envs.VLLM_USE_AITER_SAMPLER:
+        logger.info_once(
+            "AITER sampler disabled via VLLM_USE_AITER_SAMPLER=0; "
+            "using native sampler."
+        )
+        return False
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx12x
+
+        if on_gfx12x():
+            logger.info_once(
+                "AITER sampler disabled on gfx1201; using native sampler."
+            )
+            return False
+    return rocm_aiter_ops.is_enabled()
+
+
 class TopKTopPSampler(nn.Module):
     """
     Module that performs optional top-k and top-p filtering followed by
@@ -109,7 +127,7 @@ class TopKTopPSampler(nn.Module):
                 self.forward = self.forward_native
         elif (
             logprobs_mode not in ("processed_logits", "processed_logprobs")
-            and rocm_aiter_ops.is_enabled()
+            and aiter_sampler_supported()
         ):
             self.aiter_ops = None
             self._aiter_ops_import_failed = False

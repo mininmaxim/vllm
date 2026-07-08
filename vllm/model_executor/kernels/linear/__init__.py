@@ -15,6 +15,8 @@ import stability.
 
 from typing import TypeVar
 
+import os
+
 import torch
 
 import vllm.envs as envs
@@ -150,6 +152,9 @@ from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
 from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
     DeepGemmFp8BlockScaledMMKernel,
 )
+from vllm.model_executor.kernels.linear.scaled_mm.esdmax import (
+    EsdmaxRocmFp8BlockScaledMMKernel,
+)
 from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
     FlashInferFp8DeepGEMMDynamicBlockScaledKernel,
     FlashInferFP8ScaledMMLinearKernel,
@@ -193,6 +198,58 @@ def _get_linear_backend() -> str:
     return "auto"
 
 
+def _log_fp8_backend_selection_debug(
+    original_kernels: list[type],
+    platform_kernels: list[type],
+    results: list[tuple[str, bool, str]],
+    selected: type | None,
+) -> None:
+    if os.getenv("ESDMAX_FP8_DEBUG", "0") not in ("1", "true", "True"):
+        return
+    kernel_names = {kernel.__name__ for kernel in original_kernels + platform_kernels}
+    if "TritonFp8BlockScaledMMKernel" not in kernel_names:
+        return
+
+    try:
+        device_name = current_platform.get_device_name()
+    except Exception as exc:
+        device_name = f"unavailable: {exc}"
+
+    try:
+        import torch
+
+        props = torch.cuda.get_device_properties(0)
+        device_arch = getattr(props, "gcnArchName", "unknown")
+    except Exception as exc:
+        device_arch = f"unavailable: {exc}"
+
+    logger.info("-----------------------------------")
+    logger.info("FP8 backend selection")
+    logger.info("env:")
+    logger.info(
+        "VLLM_ROCM_USE_ESDMAX_FP8_GEMM=%s",
+        envs.VLLM_ROCM_USE_ESDMAX_FP8_GEMM,
+    )
+    logger.info("platform=%s", current_platform._enum)
+    logger.info("device=%s arch=%s", device_name, device_arch)
+    logger.info("linear_backend=%s", _get_linear_backend())
+    logger.info("Registered candidates before backend filter:")
+    for kernel in original_kernels:
+        logger.info("%s", kernel.__name__)
+    logger.info("Candidates:")
+    for kernel in platform_kernels:
+        logger.info("%s", kernel.__name__)
+    logger.info("Checks:")
+    for name, accepted, reason in results:
+        if accepted:
+            logger.info("Checking %s: accepted", name)
+        else:
+            logger.info("Checking %s: rejected: reason=%s", name, reason)
+    if selected is not None:
+        logger.info("Selected %s", selected.__name__)
+    logger.info("-----------------------------------")
+
+
 # Mapping from linear_backend name to the set of kernel classes it covers.
 # When a user sets --linear-backend <name>, only kernels in the corresponding
 # set are considered candidates. If none can implement the layer config,
@@ -234,6 +291,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type]] = {
     },
     "triton": {
         TritonInt8ScaledMMLinearKernel,
+        EsdmaxRocmFp8BlockScaledMMKernel,
         TritonFp8BlockScaledMMKernel,
         TritonW4A16LinearKernel,
     },
@@ -338,6 +396,7 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
     ],
     PlatformEnum.ROCM: [
         AiterFp8BlockScaledMMKernel,
+        EsdmaxRocmFp8BlockScaledMMKernel,
         TritonFp8BlockScaledMMKernel,
     ],
     PlatformEnum.CPU: [
@@ -519,6 +578,7 @@ def choose_scaled_mm_linear_kernel(
         )
 
     platform_kernels = possible_kernels[current_platform._enum]
+    original_platform_kernels = list(platform_kernels)
 
     # Apply --linear-backend filtering when set.
     linear_backend = _get_linear_backend()
@@ -531,13 +591,24 @@ def choose_scaled_mm_linear_kernel(
             )
         platform_kernels = filtered
 
+    selection_results: list[tuple[str, bool, str]] = []
     for kernel in platform_kernels:
         is_supported_and_can_implement, failure_reason = (
             is_supported_and_can_implement_kernel(kernel, config, compute_capability)
         )
+        selection_results.append(
+            (kernel.__name__, is_supported_and_can_implement, failure_reason)
+        )
         if is_supported_and_can_implement:
+            _log_fp8_backend_selection_debug(
+                original_platform_kernels, platform_kernels, selection_results, kernel
+            )
             return kernel
         failure_reason_list.append(failure_reason)
+
+    _log_fp8_backend_selection_debug(
+        original_platform_kernels, platform_kernels, selection_results, None
+    )
 
     raise ValueError(
         "Failed to find a kernel that can implement the "
