@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import ABC, abstractmethod
+import atexit
 from dataclasses import dataclass
+import os
+from time import time
 from typing import ClassVar
-
+from time import perf_counter_ns as _pc
 import torch
 from typing_extensions import Self
 
@@ -20,6 +23,32 @@ from ..base import (
 )
 from .ScaledMMLinearKernel import FP8ScaledMMLinearLayerConfig
 
+ESDMAX_PROF = os.environ.get("ESDMAX_PROFILE", "0") == "1"
+
+
+class TimeRecord:
+    key: str
+    calls: int
+    total_ns: int
+    call_type: str
+    intput_view_total_ns: int
+    quant_total_ns: int
+    apply_total_ns: int
+    tooutput_total_ns: int
+
+    def __init__(self):
+        self.key = None
+        self.calls = 0
+        self.total_ns = 0
+        self.intput_view_total_ns = 0
+        self.quant_total_ns = 0
+        self.apply_total_ns = 0
+        self.tooutput_total_ns = 0
+
+
+
+
+FP8_RC_BY_KEY: dict[str, TimeRecord] = {}
 
 @dataclass
 class FP8BlockParams(FP8Params):
@@ -45,7 +74,9 @@ class Fp8BlockScaledMMLinearKernel(
     # Set to False in subclasses that accept BF16 input directly (e.g. FlashInfer)
     # and therefore do not need the input quantization step in apply_weights.
     apply_input_quant: ClassVar[bool] = True
-
+    name: str = ""
+    key = None
+    current_rc: TimeRecord | None = None
     def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
         super().__init__(config)
         act_scale_descriptor = config.activation_quant_key.scale
@@ -57,6 +88,8 @@ class Fp8BlockScaledMMLinearKernel(
             use_ue8m0=False,
         )
         self.use_triton = False
+        self.name = self.__class__.__name__
+      
 
     @classmethod
     def can_implement(cls, config: FP8ScaledMMLinearLayerConfig):
@@ -101,9 +134,17 @@ class Fp8BlockScaledMMLinearKernel(
         bias: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
+        
+        if ESDMAX_PROF:
+            t0 = _pc()
+            self.current_rc = None
+
+
         out_dtype = self.config.out_dtype
         params = self._get_layer_params(layer)
         weight = params.weight
+      
+        
         weight_scale = (
             params.weight_scale
             if params.weight_scale_inv is None
@@ -115,7 +156,8 @@ class Fp8BlockScaledMMLinearKernel(
         # View input as 2D matrix for fp8 methods
         input_2d = x.view(-1, x.shape[-1])
         output_shape = [*x.shape[:-1], weight.shape[0]]
-
+        if ESDMAX_PROF:
+            t1 = _pc()
         if self.apply_input_quant:
             q_input, input_scale = self.quant_fp8(
                 input_2d, input_scale, scale_up, use_triton=self.use_triton
@@ -129,6 +171,8 @@ class Fp8BlockScaledMMLinearKernel(
                 input_scale if input_scale is not None else input_2d.new_empty(1)
             )
 
+        if ESDMAX_PROF:
+            t2 = _pc()
         output = self.apply_block_scaled_mm(
             A=q_input,
             B=weight,
@@ -136,9 +180,48 @@ class Fp8BlockScaledMMLinearKernel(
             Bs=weight_scale,
         )
 
+        if ESDMAX_PROF:
+            t3 = _pc()
+
+        if ESDMAX_PROF and self.current_rc is None:
+            key =(f"{self.name}_{self.weight_group_shape.row}x{self.weight_group_shape.col}"
+                        f"_W{tuple(weight.shape)}"
+                        )
+            self.current_rc = FP8_RC_BY_KEY.get(key)
+            if self.current_rc is None:
+                self.current_rc = TimeRecord()
+                self.current_rc.key = key
+                FP8_RC_BY_KEY[key] = self.current_rc
+
         if bias is not None:
             output = output + bias
-        return output.to(dtype=out_dtype).view(*output_shape)
+        ou = output.to(dtype=out_dtype).view(*output_shape)
+        if ESDMAX_PROF:
+            t4 = _pc()
+            self.current_rc.total_ns += t4 - t0
+            self.current_rc.calls += 1
+            self.current_rc.intput_view_total_ns += t1 -t0
+            self.current_rc.quant_total_ns += t2 - t1
+            self.current_rc.apply_total_ns += t3 - t2
+            self.current_rc.tooutput_total_ns += t4 - t3
+    
+
+            if self.current_rc.calls % 10000 == 0:
+                print("\n=== FP8 apply_weights profile ===")
+              
+                for (key, val) in FP8_RC_BY_KEY.items():
+                    print(
+                        f"{key}: "
+                        f"call_type={val.call_type} "
+                        f"calls={val.calls} "
+                        f"total_ms={val.total_ns / 1e6:.3f} "
+                        f"avg_us={val.total_ns / val.calls / 1e3:.3f} "
+                        f"intput_view_total_ms={val.intput_view_total_ns / 1e6:.3f} "
+                        f"quant_total_ms={val.quant_total_ns / 1e6:.3f} "
+                        f"apply_total_ms={val.apply_total_ns / 1e6:.3f} "
+                        f"tooutput_total_ms={val.tooutput_total_ns / 1e6:.3f} " 
+                    )
+        return ou
 
     @abstractmethod
     def apply_block_scaled_mm(

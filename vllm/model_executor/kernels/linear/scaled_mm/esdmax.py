@@ -1,0 +1,750 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import importlib.util
+import os
+import time
+from functools import lru_cache
+from pathlib import Path
+
+import torch
+
+import vllm.envs as envs
+from vllm.logger import init_logger
+from vllm.platforms import current_platform
+
+from .BlockScaledMMLinearKernel import FP8_RC_BY_KEY, ESDMAX_PROF, Fp8BlockScaledMMLinearKernel, TimeRecord
+from .ScaledMMLinearKernel import FP8ScaledMMLinearLayerConfig
+
+logger = init_logger(__name__)
+
+_DEFAULT_WEIGHT_GROUP_SHAPE = (128, 128)
+_DISPATCH_LOGGED_KEYS: set[tuple[int, int, int, tuple[int, ...]]] = set()
+_FALLBACK_LOGGED_KEYS: set[tuple[str, int, int, int, tuple[int, ...]]] = set()
+
+
+def _is_gfx1201_r9700() -> bool:
+    try:
+        device_name = current_platform.get_device_name().replace(" ", "_")
+    except Exception:
+        device_name = ""
+
+    try:
+        props = torch.cuda.get_device_properties(0)
+        gcn_arch = getattr(props, "gcnArchName", "")
+    except Exception:
+        gcn_arch = ""
+
+    return "R9700" in device_name and "gfx1201" in gcn_arch
+
+
+def _resolve_extension_path() -> Path | None:
+    lib_path = os.getenv("ESDMAX_FP8_KERNEL_LIB")
+    if lib_path:
+        return Path(lib_path)
+
+    kernel_dir_env = os.getenv("ESDMAX_FP8_KERNEL_DIR")
+    if not kernel_dir_env:
+        return None
+
+    kernel_dir = Path(kernel_dir_env)
+    so_files = sorted(kernel_dir.glob("r9700_fp8_gfx1201*.so"))
+    return so_files[-1] if so_files else None
+
+
+@lru_cache(maxsize=1)
+def _load_extension() -> tuple[bool, str | None]:
+    path = _resolve_extension_path()
+    if path is None:
+        return False, "ESDMAX_FP8_KERNEL_LIB/ESDMAX_FP8_KERNEL_DIR is not set"
+    if not path.exists():
+        return False, f"extension path does not exist: {path}"
+
+    try:
+        spec = importlib.util.spec_from_file_location("r9700_fp8_gfx1201", path)
+        if spec is None or spec.loader is None:
+            return False, f"failed to create import spec for {path}"
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        return False, f"failed to load {path}: {exc}"
+
+    if not hasattr(torch.ops, "r9700_fp8") or not hasattr(
+        torch.ops.r9700_fp8, "gemm_fp8"
+    ):
+        return False, "torch.ops.r9700_fp8.gemm_fp8 is unavailable"
+
+    return True, None
+
+
+def _fallback_triton(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+    output_dtype: torch.dtype,
+    weight_group_shape: object,
+) -> torch.Tensor:
+    block_shape = [weight_group_shape.row, weight_group_shape.col]
+    return torch.ops.vllm.w8a8_triton_block_scaled_mm_func(
+        A, B, As, Bs, block_shape, output_dtype
+    )
+
+
+def _debug_enabled() -> bool:
+    return os.getenv("ESDMAX_FP8_DEBUG", "0") in ("1", "true", "True")
+
+
+def _sync_debug_enabled() -> bool:
+    return os.getenv("ESDMAX_FP8_SYNC_DEBUG", "0") in ("1", "true", "True")
+
+
+def _strict_native_enabled() -> bool:
+    return os.getenv("ESDMAX_STRICT_NATIVE", "0") in ("1", "true", "True")
+
+
+def _fused_quant_enabled() -> bool:
+    """Gate the fused quant+GEMM decode path, for A/B against quant + GEMM."""
+    return os.getenv("ESDMAX_FP8_FUSED_QUANT", "1") in ("1", "true", "True")
+
+
+def _maybe_sync() -> None:
+    if _sync_debug_enabled():
+        torch.cuda.synchronize()
+
+
+def _tensor_bytes(t: torch.Tensor) -> int:
+    return t.numel() * t.element_size()
+
+
+def _fallback_with_reason(
+    reason: str,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+    output_dtype: torch.dtype,
+    weight_group_shape: object,
+    M: int,
+    N: int,
+    K: int,
+) -> torch.Tensor:
+    if _strict_native_enabled():
+        raise RuntimeError(
+            "ESDMAX strict native failure: "
+            f"reason={reason} M={M} N={N} K={K} "
+            f"A.shape={tuple(A.shape)} A.stride={tuple(A.stride())} "
+            f"B.shape={tuple(B.shape)} B.stride={tuple(B.stride())} "
+            f"As.shape={tuple(As.shape)} As.stride={tuple(As.stride())} "
+            f"Bs.shape={tuple(Bs.shape)} Bs.stride={tuple(Bs.stride())}"
+        )
+
+    key = (reason, M, N, K, tuple(B.stride()))
+    if key not in _FALLBACK_LOGGED_KEYS:
+        _FALLBACK_LOGGED_KEYS.add(key)
+        logger.warning(
+            "ESDMAX fallback: backend=triton_fallback reason=%s "
+            "shape=(%s,%s,%s) B.stride=%s",
+            reason,
+            M,
+            N,
+            K,
+            tuple(B.stride()),
+        )
+    return _fallback_triton(A, B, As, Bs, output_dtype, weight_group_shape)
+
+
+def _native_supports(
+    M: int,
+    N: int,
+    K: int,
+    activation_group_shape: object,
+    weight_group_shape: object,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+) -> tuple[bool, str | None]:
+    return True, None
+
+
+class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+    apply_input_quant = True
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if not envs.VLLM_ROCM_USE_ESDMAX_FP8_GEMM:
+            return False, "requires VLLM_ROCM_USE_ESDMAX_FP8_GEMM=1"
+        if not current_platform.is_rocm():
+            return False, "requires ROCm"
+        if not _is_gfx1201_r9700():
+            return False, "requires AMD Radeon AI PRO R9700 gfx1201"
+
+        loaded, reason = _load_extension()
+        if not loaded:
+            logger.warning_once(
+                "EsdmaxRocmFp8BlockScaledMMKernel unavailable: %s. "
+                "Falling back to the next FP8 block-scaled kernel.",
+                reason,
+            )
+            return False, reason
+
+        return True, None
+
+    @classmethod
+    def can_implement(
+        cls, config: FP8ScaledMMLinearLayerConfig
+    ) -> tuple[bool, str | None]:
+        can_implement, reason = super().can_implement(config)
+        if not can_implement:
+            return False, reason
+
+        fp8_dtypes = {torch.float8_e4m3fn, current_platform.fp8_dtype()}
+        if config.weight_quant_key.dtype not in fp8_dtypes:
+            return False, f"unsupported weight dtype {config.weight_quant_key.dtype}"
+        if config.activation_quant_key.dtype not in fp8_dtypes:
+            return (
+                False,
+                f"unsupported activation dtype {config.activation_quant_key.dtype}",
+            )
+
+        if _debug_enabled():
+            N, K = config.weight_shape
+            activation_group_shape = config.activation_quant_key.scale.group_shape
+            weight_group_shape = config.weight_quant_key.scale.group_shape
+            logger.info(
+                "ESDMAX candidate accepted by coarse gate "
+                "N=%s,K=%s,activation_group_shape=%s,weight_group_shape=%s",
+                N,
+                K,
+                activation_group_shape,
+                weight_group_shape,
+            )
+        return True, None
+
+    def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
+        super().__init__(config)
+        self.use_triton = False
+        self._native_support_cache = {}
+        self._debug_logged_shapes = set()
+        N, K = config.weight_shape
+        logger.debug(
+            "Selected EsdmaxRocmFp8BlockScaledMMKernel for shape N=%s,K=%s",
+            N,
+            K,
+        )
+
+    _logged_layout_keys: set[tuple] = set()
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        params = self._get_layer_params(layer)
+        weight_scale = (
+            params.weight_scale
+            if params.weight_scale_inv is None
+            else params.weight_scale_inv
+        )
+        activation_group_shape = self.config.activation_quant_key.scale.group_shape
+        weight_group_shape = self.config.weight_quant_key.scale.group_shape
+        key = (
+            tuple(params.weight.shape),
+            tuple(params.weight.stride()),
+            params.weight.dtype,
+            tuple(weight_scale.shape),
+            tuple(weight_scale.stride()),
+            activation_group_shape,
+            weight_group_shape,
+        )
+        if key not in type(self)._logged_layout_keys:
+            type(self)._logged_layout_keys.add(key)
+            logger.info(
+                "ESDMAX original vLLM FP8 weight layout "
+                "B.shape=%s B.stride=%s B.is_contiguous=%s "
+                "B.storage_offset=%s weight_scale.shape=%s "
+                "weight_scale.stride=%s activation_group_shape=%s "
+                "weight_group_shape=%s",
+                tuple(params.weight.shape),
+                tuple(params.weight.stride()),
+                params.weight.is_contiguous(),
+                params.weight.storage_offset(),
+                tuple(weight_scale.shape),
+                tuple(weight_scale.stride()),
+                activation_group_shape,
+                weight_group_shape,
+            )
+            logger.info(
+                "ESDMAX FP8 cache initialized cached weight tensors: 0 "
+                "packed blocks: 0 original_weight_bytes=%s "
+                "packed_weight_bytes=0 scale_bytes=0 total_extra_cache_bytes=0",
+                _tensor_bytes(params.weight),
+            )
+            if (
+                params.weight.dim() == 2
+                and params.weight.stride(1) == 1
+                and params.weight.stride(0) >= params.weight.shape[1]
+                and params.weight.stride(0) % 4 == 0
+            ):
+                logger.info(
+                    "ESDMAX accepted padded row-major B layout "
+                    "B.shape=%s B.stride=%s B.is_contiguous=%s",
+                    tuple(params.weight.shape),
+                    tuple(params.weight.stride()),
+                    params.weight.is_contiguous(),
+                )
+
+    def _native_decode_op(self):
+        return getattr(torch.ops.r9700_fp8, "block_scaled_gemm_fp8", None)
+
+    def _native_prefill_op(self):
+        return getattr(torch.ops.r9700_fp8, "block_scaled_gemm_fp8_prefill", None)
+
+    def _native_fused_quant_op(self):
+        return getattr(torch.ops.r9700_fp8, "block_scaled_quant_gemm_fp8", None)
+
+    def _native_fused_quant_supports_op(self):
+        return getattr(
+            torch.ops.r9700_fp8, "supports_block_scaled_quant_gemm_fp8", None
+        )
+
+    def _native_supports_op(self, call_type: str):
+        if call_type == "native_prefill":
+            return getattr(
+                torch.ops.r9700_fp8, "supports_block_scaled_gemm_fp8_prefill", None
+            )
+        return getattr(torch.ops.r9700_fp8, "supports_block_scaled_gemm_fp8", None)
+
+    def _set_profile_call_type(self, call_type: str) -> None:
+        if ESDMAX_PROF and self.current_rc is not None:
+            self.current_rc.call_type = call_type
+
+    def _apply_fused_quant_gemm(
+        self,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        Bs: torch.Tensor,
+        M: int,
+        N: int,
+        K: int,
+        activation_group_shape: object,
+        weight_group_shape: object,
+    ) -> torch.Tensor | None:
+        debug = _debug_enabled()
+        dispatch_start = time.perf_counter() if debug else 0.0
+        call_type = "native_fused_quant_gemm"
+        if not _fused_quant_enabled():
+            return None
+        if M > 32:
+            return None
+        if A.dtype not in (torch.bfloat16, torch.float16):
+            return None
+        if not A.is_contiguous():
+            return None
+        fused_op = self._native_fused_quant_op()
+        if fused_op is None:
+            return None
+
+        support_key = (
+            "native_fused_quant_gemm",
+            M,
+            N,
+            K,
+            activation_group_shape.row,
+            activation_group_shape.col,
+            weight_group_shape.row,
+            weight_group_shape.col,
+            tuple(A.stride()),
+            tuple(B.stride()),
+            tuple(Bs.stride()),
+            A.dtype,
+        )
+        support_result = self._native_support_cache.get(support_key)
+        if support_result is None:
+            supports_op = self._native_fused_quant_supports_op()
+            if supports_op is None:
+                support_result = (True, None)
+            else:
+                try:
+                    supported = bool(
+                        supports_op(
+                            M,
+                            N,
+                            K,
+                            activation_group_shape.row,
+                            activation_group_shape.col,
+                            weight_group_shape.row,
+                            weight_group_shape.col,
+                        )
+                    )
+                    support_result = (
+                        supported,
+                        None
+                        if supported
+                        else "native_fused_quant_gemm support predicate returned false",
+                    )
+                except (NotImplementedError, RuntimeError):
+                    support_result = (True, None)
+            self._native_support_cache[support_key] = support_result
+        supported, unsupported_reason = support_result
+        if not supported:
+            if _debug_enabled():
+                logger.info(
+                    "ESDMAX fused quant GEMM unsupported M=%s,N=%s,K=%s: %s",
+                    M,
+                    N,
+                    K,
+                    unsupported_reason,
+                )
+            return None
+
+        dispatch_log_key = (call_type, M, N, K, tuple(B.stride()))
+        if debug and dispatch_log_key not in _DISPATCH_LOGGED_KEYS:
+            _DISPATCH_LOGGED_KEYS.add(dispatch_log_key)
+            logger.info(
+                "ESDMAX DISPATCH shape=(%s,%s,%s) W_shape=%s B.stride=%s "
+                "backend=%s",
+                M,
+                N,
+                K,
+                tuple(B.shape),
+                tuple(B.stride()),
+                call_type,
+            )
+
+        self._set_profile_call_type(call_type)
+        output = torch.empty((M, N), device=A.device, dtype=self.config.out_dtype)
+        try:
+            native_start = time.perf_counter() if debug else 0.0
+            output = fused_op(
+                A,
+                B,
+                Bs,
+                output,
+                M,
+                N,
+                K,
+                activation_group_shape.row,
+                activation_group_shape.col,
+                weight_group_shape.row,
+                weight_group_shape.col,
+                B.stride(0),
+                B.stride(1),
+            )
+            _maybe_sync()
+            native_elapsed_ms = (
+                (time.perf_counter() - native_start) * 1000.0 if debug else 0.0
+            )
+        except (NotImplementedError, RuntimeError, ValueError) as exc:
+            if _strict_native_enabled():
+                raise RuntimeError(
+                    "ESDMAX strict native fused quant failure: "
+                    f"reason={exc} M={M} N={N} K={K} "
+                    f"A.shape={tuple(A.shape)} A.stride={tuple(A.stride())} "
+                    f"A.dtype={A.dtype} B.shape={tuple(B.shape)} "
+                    f"B.stride={tuple(B.stride())} Bs.shape={tuple(Bs.shape)} "
+                    f"Bs.stride={tuple(Bs.stride())}"
+                ) from exc
+            key = ("native_fused_quant_gemm", M, N, K, tuple(B.stride()))
+            if key not in _FALLBACK_LOGGED_KEYS:
+                _FALLBACK_LOGGED_KEYS.add(key)
+                logger.warning(
+                    "ESDMAX fallback: backend=fallback_quant_plus_gemm "
+                    "reason=fused quant GEMM runtime exception: %s "
+                    "shape=(%s,%s,%s) B.stride=%s",
+                    exc,
+                    M,
+                    N,
+                    K,
+                    tuple(B.stride()),
+                )
+            return None
+
+        debug_shape_key = (call_type, M, N, K, activation_group_shape, weight_group_shape)
+        if debug and debug_shape_key not in self._debug_logged_shapes:
+            self._debug_logged_shapes.add(debug_shape_key)
+            dispatch_us = (time.perf_counter() - dispatch_start) * 1_000_000.0
+            logger.info(
+                "ESDMAX dispatch M=%s,N=%s,K=%s W_shape=%s backend=%s "
+                "dispatch_us=%.1f native_launch=True native_launch_elapsed_ms=%.3f "
+                "cache_hit=True",
+                M,
+                N,
+                K,
+                tuple(B.shape),
+                call_type,
+                dispatch_us,
+                native_elapsed_ms,
+            )
+        return output
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if ESDMAX_PROF:
+            t0 = time.perf_counter_ns()
+            self.current_rc = None
+
+        out_dtype = self.config.out_dtype
+        params = self._get_layer_params(layer)
+        weight = params.weight
+        weight_scale = (
+            params.weight_scale
+            if params.weight_scale_inv is None
+            else params.weight_scale_inv
+        )
+        input_scale = params.input_scale
+        scale_up = params.input_scale_ub
+
+        input_2d = x.view(-1, x.shape[-1])
+        M = input_2d.shape[0]
+        N, K = weight.shape
+        output_shape = [*x.shape[:-1], N]
+
+        if ESDMAX_PROF:
+            key = (
+                f"{self.name}_{self.weight_group_shape.row}x"
+                f"{self.weight_group_shape.col}_W{tuple(weight.shape)}_{M}"
+            )
+            self.current_rc = FP8_RC_BY_KEY.get(key)
+            if self.current_rc is None:
+                self.current_rc = TimeRecord()
+                self.current_rc.key = key
+                FP8_RC_BY_KEY[key] = self.current_rc
+            t1 = time.perf_counter_ns()
+
+        activation_group_shape = self.config.activation_quant_key.scale.group_shape
+        weight_group_shape = self.config.weight_quant_key.scale.group_shape
+        output = self._apply_fused_quant_gemm(
+            input_2d,
+            weight,
+            weight_scale,
+            M,
+            N,
+            K,
+            activation_group_shape,
+            weight_group_shape,
+        )
+
+        if output is not None:
+            if ESDMAX_PROF:
+                t2 = t1
+                t3 = time.perf_counter_ns()
+        else:
+            self._set_profile_call_type("fallback_quant_plus_gemm")
+            q_input, input_scale = self.quant_fp8(
+                input_2d, input_scale, scale_up, use_triton=self.use_triton
+            )
+            if ESDMAX_PROF:
+                t2 = time.perf_counter_ns()
+            output = self.apply_block_scaled_mm(
+                A=q_input,
+                B=weight,
+                As=input_scale,
+                Bs=weight_scale,
+            )
+            if ESDMAX_PROF:
+                t3 = time.perf_counter_ns()
+
+        if bias is not None:
+            output = output + bias
+
+        output = output.to(dtype=out_dtype).view(*output_shape)
+        if ESDMAX_PROF:
+            t4 = time.perf_counter_ns()
+            self.current_rc.total_ns += t4 - t0
+            self.current_rc.calls += 1
+            self.current_rc.intput_view_total_ns += t1 - t0
+            self.current_rc.quant_total_ns += t2 - t1
+            self.current_rc.apply_total_ns += t3 - t2
+            self.current_rc.tooutput_total_ns += t4 - t3
+
+            if self.current_rc.calls % 10000 == 0:
+                print("\n=== FP8 apply_weights profile ===")
+                for key, val in FP8_RC_BY_KEY.items():
+                    print(
+                        f"{key}: "
+                        f"call_type={val.call_type} "
+                        f"calls={val.calls} "
+                        f"total_ms={val.total_ns / 1e6:.3f} "
+                        f"avg_us={val.total_ns / val.calls / 1e3:.3f} "
+                        f"intput_view_total_ms="
+                        f"{val.intput_view_total_ns / 1e6:.3f} "
+                        f"quant_total_ms={val.quant_total_ns / 1e6:.3f} "
+                        f"apply_total_ms={val.apply_total_ns / 1e6:.3f} "
+                        f"tooutput_total_ms="
+                        f"{val.tooutput_total_ns / 1e6:.3f} "
+                    )
+
+        return output
+
+    def apply_block_scaled_mm(
+        self,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+    ) -> torch.Tensor:
+        debug = _debug_enabled()
+        dispatch_start = time.perf_counter() if debug else 0.0
+        N, K = B.shape
+        M = A.numel() // K
+        activation_group_shape = self.config.activation_quant_key.scale.group_shape
+        weight_group_shape = self.config.weight_quant_key.scale.group_shape
+
+        if ESDMAX_PROF and self.current_rc is None:
+            key = (
+                f"{self.name}_{self.weight_group_shape.row}x"
+                f"{self.weight_group_shape.col}_W{tuple(B.shape)}_{M}"
+            )
+            self.current_rc = FP8_RC_BY_KEY.get(key)
+            if self.current_rc is None:
+                self.current_rc = TimeRecord()
+                self.current_rc.key = key
+                FP8_RC_BY_KEY[key] = self.current_rc
+
+        def fallback(reason: str) -> torch.Tensor:
+            self._set_profile_call_type("triton_fallback")
+            return _fallback_with_reason(
+                reason,
+                A,
+                B,
+                As,
+                Bs,
+                self.config.out_dtype,
+                weight_group_shape,
+                M,
+                N,
+                K,
+            )
+
+        if B.dim() != 2 or B.shape[0] != N or B.shape[1] != K:
+            return fallback(f"unsupported B shape {tuple(B.shape)} for N={N},K={K}")
+        if B.stride(1) != 1:
+            return fallback(f"unsupported stride: B.stride(1)={B.stride(1)}")
+        if B.stride(0) < K:
+            return fallback(f"unsupported stride: B.stride(0)={B.stride(0)} < K={K}")
+        if B.stride(0) % 4 != 0:
+            return fallback(
+                f"unsupported stride: B.stride(0)={B.stride(0)} not divisible by 4"
+            )
+
+        fp8_input_dtypes = {torch.uint8, torch.float8_e4m3fn}
+        if A.dtype not in fp8_input_dtypes:
+            return fallback(f"unsupported quantized A dtype {A.dtype}")
+
+        call_type = "native_decode" if M <= 32 else "native_prefill"
+        block_scaled_op = (
+            self._native_decode_op() if call_type == "native_decode"
+            else self._native_prefill_op()
+        )
+        if block_scaled_op is None:
+            return fallback(f"{call_type} op unavailable")
+
+        support_key = (
+            call_type,
+            M,
+            N,
+            K,
+            activation_group_shape.row,
+            activation_group_shape.col,
+            weight_group_shape.row,
+            weight_group_shape.col,
+            tuple(A.stride()),
+            tuple(B.stride()),
+            tuple(As.stride()),
+            tuple(Bs.stride()),
+        )
+        support_result = self._native_support_cache.get(support_key)
+        if support_result is None:
+            supports_op = self._native_supports_op(call_type)
+            if supports_op is None:
+                support_result = (True, None)
+            else:
+                try:
+                    supported = bool(
+                        supports_op(
+                            M,
+                            N,
+                            K,
+                            activation_group_shape.row,
+                            activation_group_shape.col,
+                            weight_group_shape.row,
+                            weight_group_shape.col,
+                        )
+                    )
+                    support_result = (
+                        supported,
+                        None
+                        if supported
+                        else f"{call_type} support predicate returned false",
+                    )
+                except (NotImplementedError, RuntimeError):
+                    support_result = (True, None)
+            self._native_support_cache[support_key] = support_result
+        native_supported, unsupported_reason = support_result
+        if not native_supported:
+            return fallback(f"unsupported shape: {unsupported_reason}")
+
+        dispatch_log_key = (call_type, M, N, K, tuple(B.stride()))
+        if debug and dispatch_log_key not in _DISPATCH_LOGGED_KEYS:
+            _DISPATCH_LOGGED_KEYS.add(dispatch_log_key)
+            logger.info(
+                "ESDMAX DISPATCH shape=(%s,%s,%s) W_shape=%s B.stride=%s "
+                "backend=%s",
+                M,
+                N,
+                K,
+                tuple(B.shape),
+                tuple(B.stride()),
+                call_type,
+            )
+
+        self._set_profile_call_type(call_type)
+        try:
+            native_start = time.perf_counter() if debug else 0.0
+            output = torch.empty((M, N), device=A.device, dtype=self.config.out_dtype)
+            output = block_scaled_op(
+                A,
+                B,
+                As,
+                Bs,
+                output,
+                M,
+                N,
+                K,
+                activation_group_shape.row,
+                activation_group_shape.col,
+                weight_group_shape.row,
+                weight_group_shape.col,
+                B.stride(0),
+                B.stride(1),
+            )
+            _maybe_sync()
+            native_elapsed_ms = (
+                (time.perf_counter() - native_start) * 1000.0 if debug else 0.0
+            )
+        except (NotImplementedError, RuntimeError, ValueError) as exc:
+            return fallback(f"{call_type} runtime exception: {exc}")
+
+        debug_shape_key = (call_type, M, N, K, activation_group_shape, weight_group_shape)
+        if debug and debug_shape_key not in self._debug_logged_shapes:
+            self._debug_logged_shapes.add(debug_shape_key)
+            dispatch_us = (time.perf_counter() - dispatch_start) * 1_000_000.0
+            logger.info(
+                "ESDMAX dispatch M=%s,N=%s,K=%s W_shape=%s backend=%s "
+                "dispatch_us=%.1f native_launch=True native_launch_elapsed_ms=%.3f "
+                "cache_hit=True",
+                M,
+                N,
+                K,
+                tuple(B.shape),
+                call_type,
+                dispatch_us,
+                native_elapsed_ms,
+            )
+        return output
