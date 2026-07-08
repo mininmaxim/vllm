@@ -128,9 +128,9 @@ def _supports_decode(M, N, K, agm, agk, bgn, bgk) -> bool:
 
 
 def _supports_prefill(M, N, K, agm, agk, bgn, bgk) -> bool:
+    # M need not be a multiple of 64: the kernel guards the ragged final m-tile.
     return (
         M > 32
-        and M % 64 == 0
         and N > 0
         and K > 0
         and N % 64 == 0
