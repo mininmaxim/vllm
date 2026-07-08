@@ -516,7 +516,29 @@ def _decompose_size_nodes(graph: fx.GraphModule) -> None:
                         f"'{node.name}'"
                     )
 
-        # Replace size node in each user's args.
+        # `x.size(dim)` is also captured as call_method target="size", with the
+        # dim as node.args[1]. It returns a single value, not the shape tuple, so
+        # its users must be rewritten with dims[dim] rather than the spliced tuple.
+        scalar_dim: int | None = None
+        if len(node.args) >= 2 and isinstance(node.args[1], int):
+            scalar_dim = node.args[1]
+
+        if scalar_dim is not None:
+            # Single dim value: substitute dims[scalar_dim] at every use,
+            # including nested tuple/list/slice/kwarg positions.
+            repl = dims[scalar_dim]
+            for user in list(node.users):
+                user.args = tuple(
+                    _replace_size_in_arg(a, node, repl) for a in user.args
+                )
+                user.kwargs = {
+                    k: _replace_size_in_arg(v, node, repl)
+                    for k, v in user.kwargs.items()
+                }
+            graph.graph.erase_node(node)
+            continue
+
+        # Replace no-arg size() node in each user's args.
         for user in list(node.users):
             if (
                 user.op == "call_function"
@@ -532,9 +554,9 @@ def _decompose_size_nodes(graph: fx.GraphModule) -> None:
                 )
                 user.replace_all_uses_with(dims[idx])
                 graph.graph.erase_node(user)
-            else:
-                # User consumes the full size tuple (e.g. view(clone, size))
-                # → view(clone, d0, d1, ...)
+            elif any(arg is node for arg in user.args):
+                # User consumes the full size tuple as a top-level positional
+                # (e.g. view(clone, size)) → splice as varargs view(clone, d0, ...)
                 new_args = []
                 for arg in user.args:
                     if arg is node:
@@ -542,7 +564,43 @@ def _decompose_size_nodes(graph: fx.GraphModule) -> None:
                     else:
                         new_args.append(arg)
                 user.args = tuple(new_args)
+            else:
+                # The full size tuple referenced from a nested position (inside a
+                # tuple/list literal, a slice, or a kwarg): replace in place with
+                # the reconstructed tuple(dims).
+                dims_tuple = tuple(dims)
+                user.args = tuple(
+                    _replace_size_in_arg(a, node, dims_tuple) for a in user.args
+                )
+                user.kwargs = {
+                    k: _replace_size_in_arg(v, node, dims_tuple)
+                    for k, v in user.kwargs.items()
+                }
         graph.graph.erase_node(node)
+
+
+def _replace_size_in_arg(arg, node: fx.Node, replacement):
+    """Recursively replace occurrences of `node` in an FX arg with `replacement`.
+
+    Handles tuples, lists, slices and dicts; other values pass through. Used to
+    rewrite size() nodes that appear nested inside container/slice arguments,
+    which the flat-args path in _decompose_size_nodes does not reach.
+    """
+    if arg is node:
+        return replacement
+    if isinstance(arg, tuple):
+        return tuple(_replace_size_in_arg(a, node, replacement) for a in arg)
+    if isinstance(arg, list):
+        return [_replace_size_in_arg(a, node, replacement) for a in arg]
+    if isinstance(arg, slice):
+        return slice(
+            _replace_size_in_arg(arg.start, node, replacement),
+            _replace_size_in_arg(arg.stop, node, replacement),
+            _replace_size_in_arg(arg.step, node, replacement),
+        )
+    if isinstance(arg, dict):
+        return {k: _replace_size_in_arg(v, node, replacement) for k, v in arg.items()}
+    return arg
 
 
 def split_graph(
