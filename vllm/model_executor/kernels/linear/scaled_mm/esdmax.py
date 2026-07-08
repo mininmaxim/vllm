@@ -52,6 +52,32 @@ def _resolve_extension_path() -> Path | None:
     return so_files[-1] if so_files else None
 
 
+def _register_fake_impls() -> None:
+    """Meta/fake kernels so Dynamo can trace through the extension.
+
+    The GEMM ops write into `C` and return it, so the fake impl returns the same
+    tensor (the schema declares `Tensor(a!) C -> Tensor(a!)`).
+    """
+    reg = torch.library.register_fake
+
+    def _try(name, fn):
+        try:
+            reg(name, fn)
+        except RuntimeError:  # already registered in this process
+            pass
+
+    _try(
+        "r9700_fp8::gemm_fp8",
+        lambda A, B, M, N, K: A.new_empty((M, N), dtype=torch.float32),
+    )
+    # The block ops mutate C in place and return nothing (schema `-> ()`).
+    _try("r9700_fp8::block_scaled_gemm_fp8", lambda *args: None)
+    _try("r9700_fp8::block_scaled_gemm_fp8_prefill", lambda *args: None)
+    _try("r9700_fp8::block_scaled_quant_gemm_fp8", lambda *args: None)
+    if hasattr(torch.ops, "r9700_gdn"):
+        _try("r9700_gdn::flat_gdn_decode", lambda *args: None)
+
+
 @lru_cache(maxsize=1)
 def _load_extension() -> tuple[bool, str | None]:
     path = _resolve_extension_path()
@@ -74,7 +100,63 @@ def _load_extension() -> tuple[bool, str | None]:
     ):
         return False, "torch.ops.r9700_fp8.gemm_fp8 is unavailable"
 
+    _register_fake_impls()
     return True, None
+
+
+# Host-side shape predicates. These mirror supports_*() in binding.cpp exactly.
+# They must NOT be the torch ops: those return bool, and Dynamo cannot trace a
+# torch.* op with a non-Tensor return. test_fp8_decode_smoke.py asserts they stay
+# in agreement with the C++.
+_DECODE16_MAX_K = 128 * 128
+
+
+def _supports_decode(M, N, K, agm, agk, bgn, bgk) -> bool:
+    return (
+        0 < M <= 32
+        and N > 0
+        and K > 0
+        and N % 64 == 0
+        and K % 64 == 0
+        and agm > 0
+        and agk > 0
+        and bgn > 0
+        and bgk > 0
+        and agk % 64 == 0
+        and bgk % 64 == 0
+    )
+
+
+def _supports_prefill(M, N, K, agm, agk, bgn, bgk) -> bool:
+    return (
+        M > 32
+        and M % 64 == 0
+        and N > 0
+        and K > 0
+        and N % 64 == 0
+        and K % 64 == 0
+        and agm > 0
+        and agk > 0
+        and bgn > 0
+        and bgk > 0
+        and agk % 64 == 0
+        and bgk % 64 == 0
+    )
+
+
+def _supports_fused_quant(M, N, K, agm, agk, bgn, bgk) -> bool:
+    return (
+        0 < M <= 32
+        and N > 0
+        and K > 0
+        and N % 64 == 0
+        and K % 64 == 0
+        and (M > 16 or K <= _DECODE16_MAX_K)
+        and agm == 1
+        and agk == 128
+        and bgn == 128
+        and bgk == 128
+    )
 
 
 def _fallback_triton(
@@ -361,30 +443,21 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         )
         support_result = self._native_support_cache.get(support_key)
         if support_result is None:
-            supports_op = self._native_fused_quant_supports_op()
-            if supports_op is None:
-                support_result = (True, None)
-            else:
-                try:
-                    supported = bool(
-                        supports_op(
-                            M,
-                            N,
-                            K,
-                            activation_group_shape.row,
-                            activation_group_shape.col,
-                            weight_group_shape.row,
-                            weight_group_shape.col,
-                        )
-                    )
-                    support_result = (
-                        supported,
-                        None
-                        if supported
-                        else "native_fused_quant_gemm support predicate returned false",
-                    )
-                except (NotImplementedError, RuntimeError):
-                    support_result = (True, None)
+            supported = _supports_fused_quant(
+                M,
+                N,
+                K,
+                activation_group_shape.row,
+                activation_group_shape.col,
+                weight_group_shape.row,
+                weight_group_shape.col,
+            )
+            support_result = (
+                supported,
+                None
+                if supported
+                else "native_fused_quant_gemm support predicate returned false",
+            )
             self._native_support_cache[support_key] = support_result
         supported, unsupported_reason = support_result
         if not supported:
@@ -416,7 +489,8 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         output = torch.empty((M, N), device=A.device, dtype=self.config.out_dtype)
         try:
             native_start = time.perf_counter() if debug else 0.0
-            output = fused_op(
+            # Mutates `output` in place; returns nothing (schema `-> ()`).
+            fused_op(
                 A,
                 B,
                 Bs,
@@ -661,30 +735,22 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         )
         support_result = self._native_support_cache.get(support_key)
         if support_result is None:
-            supports_op = self._native_supports_op(call_type)
-            if supports_op is None:
-                support_result = (True, None)
-            else:
-                try:
-                    supported = bool(
-                        supports_op(
-                            M,
-                            N,
-                            K,
-                            activation_group_shape.row,
-                            activation_group_shape.col,
-                            weight_group_shape.row,
-                            weight_group_shape.col,
-                        )
-                    )
-                    support_result = (
-                        supported,
-                        None
-                        if supported
-                        else f"{call_type} support predicate returned false",
-                    )
-                except (NotImplementedError, RuntimeError):
-                    support_result = (True, None)
+            predicate = (
+                _supports_prefill if call_type == "native_prefill" else _supports_decode
+            )
+            supported = predicate(
+                M,
+                N,
+                K,
+                activation_group_shape.row,
+                activation_group_shape.col,
+                weight_group_shape.row,
+                weight_group_shape.col,
+            )
+            support_result = (
+                supported,
+                None if supported else f"{call_type} support predicate returned false",
+            )
             self._native_support_cache[support_key] = support_result
         native_supported, unsupported_reason = support_result
         if not native_supported:
@@ -708,7 +774,8 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         try:
             native_start = time.perf_counter() if debug else 0.0
             output = torch.empty((M, N), device=A.device, dtype=self.config.out_dtype)
-            output = block_scaled_op(
+            # Mutates `output` in place; returns nothing (schema `-> ()`).
+            block_scaled_op(
                 A,
                 B,
                 As,
