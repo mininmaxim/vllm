@@ -269,17 +269,35 @@ batches poorly, so on any multi-request workload vLLM on the *same hardware* is
 The box holds a **293k-token KV cache** (12.3 GiB free after weights), so long
 context and high concurrency are both on the table.
 
+## torch.compile (done — the biggest remaining decode lever)
+
+The backend now compiles. The blocker was our own dispatch: it branched on the
+symbolic token count `M` (`if M <= 32`) and built a dict key from it, which forced
+Dynamo to specialize num_tokens to a constant (`ConstraintViolationError` on
+`inputs_embeds`/`positions`). Fix: the whole M-dependent waterfall (fused decode →
+native decode/prefill → triton fallback) now lives in one opaque custom op
+(`esdmax::block_scaled_apply`) with a `register_fake`, and `apply_weights` uses it
+only under `torch.compiler.is_compiling()` — so the eager path is byte-for-byte
+unchanged and all 76 tests still pass. Fusing the eager glue *around* the GEMM:
+
+| config (single stream) | eager | **compiled** |
+| --- | --- | --- |
+| no MTP | 26.5 | **30.3** |
+| + MTP | 55 | **~67** |
+
+`COMPILE=1` is now the `start_vllm.sh` default (one-time ~5 min compile, cached).
+
 ## What's still on the table
 
-1. **torch.compile** to fuse the ~6.5 ms of tiny kernels (~1 tok/s). Blocked on a
-   model-level dynamic-shape constraint in the Qwen3.6 hybrid path; the extension
-   itself is now compile-clean.
-2. **A faster prefill kernel** — AITER's untuned CK GEMM beats ours on the big
+1. **A faster prefill kernel** — AITER's untuned CK GEMM beats ours on the big
    shape, so bigger tiles / better WMMA scheduling should help pp.
-3. **FP8 lm_head** — currently bf16, 9.5% of byte traffic (~1 ms/token).
+2. **FP8 lm_head** — currently bf16, 9.5% of byte traffic (~1 ms/token).
 
-Decode at 87% of the memory roofline is close to done; the leverage now is prefill
-and the fusable overhead, not the GEMM.
+Per-op kernel tuning has hit diminishing returns: retuning `XBLOCKS` 32 → 10
+lifts the isolated GEMM 33.9 → 39.2 tok/s (gate_up now beats the Triton fallback),
+but end-to-end decode does **not** move — the captured decode already saturates
+DRAM across overlapping kernels. The real levers are torch.compile, MTP, and
+batching, not the linear kernel.
 
 ---
 

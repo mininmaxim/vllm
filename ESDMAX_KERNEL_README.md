@@ -24,10 +24,19 @@ which loads the compiled kernel from `ESDMAX_FP8_KERNEL_DIR` at runtime.
 | + decode CUDA graphs | 15.2 |
 | + split-K | 21.2 |
 | + hoisted scales / continuous K pipeline / N grid-stride | **26.5** |
-| + MTP speculative decoding (single stream) | **55** |
+| + torch.compile (fuses the eager glue around the GEMM) | **30.3** |
+| + MTP speculative decoding (single stream, eager) | **55** |
+| + torch.compile **and** MTP (single stream) | **~67** |
 | + 8 concurrent requests (with MTP) | **~188 agg** |
 | bandwidth roofline (13.44 GB/GPU/token @ 580 GB/s) | 43.2 |
 | for reference: llama.cpp Q8 on the same box | 16 |
+
+torch.compile is now the default (`COMPILE=1` in `start_vllm.sh`). The backend's
+M-dependent dispatch lives behind an opaque custom op, so Dynamo no longer
+specializes the token dim; the win is fusing the ~9.7 ms/token of eager glue
+*outside* the GEMM, not the kernel. Single-stream decode is memory-bandwidth
+bound, so this is close to the practical wall — the remaining gains are MTP and
+batching, not the linear kernel.
 
 - **Prefill:** a 570-token prompt went 404 → 1242 tok/s (ragged-M fix).
 - **Concurrency** scales near-linearly (memory-bound: weights read once per
@@ -44,7 +53,7 @@ Full write-up of the engineering (including the wrong turns): see
 
 | file | change |
 |---|---|
-| `vllm/model_executor/kernels/linear/scaled_mm/esdmax.py` | the FP8 backend + host-side support predicates + fake impls |
+| `vllm/model_executor/kernels/linear/scaled_mm/esdmax.py` | the FP8 backend; M-dependent dispatch wrapped in the opaque `esdmax::block_scaled_apply` custom op so it is torch.compile-traceable (eager path unchanged, gated on `torch.compiler.is_compiling()`) |
 | `vllm/model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py` | profiling hooks |
 | `vllm/compilation/backends.py` | fix `_decompose_size_nodes` for `x.size(dim)` / nested size uses (independent bug, upstreamable) |
 | `vllm/platforms/rocm.py`, `vllm/_aiter_ops.py`, GDN / warmup / sampler | in-progress ROCm plumbing |
@@ -103,8 +112,11 @@ KERNEL_DIR=/path/to/kernels ./start_vllm.sh
 - **Do not set** `PYTORCH_TUNABLEOP_ENABLED` (tunes hipBLAS, which the custom
   kernels bypass) or `HSA_OVERRIDE_GFX_VERSION` (can break native gfx1201
   detection). See `start_vllm.sh` for the full rationale.
-- Requires `-cc.mode=none` (the extension is not yet fully torch.compile-
-  traceable); decode CUDA graphs still work via `FULL_DECODE_ONLY`.
+- **torch.compile works** (`COMPILE=1`, the default): the M-dependent kernel
+  dispatch is behind an opaque custom op (`esdmax::block_scaled_apply`) so Dynamo
+  does not specialize the token dim. First start pays a one-time ~5 min compile,
+  cached under `~/.cache/vllm/torch_compile_cache`. Set `COMPILE=0` to fall back
+  to eager (`-cc.mode=none` + `FULL_DECODE_ONLY`) if a config fails to compile.
 
 ---
 

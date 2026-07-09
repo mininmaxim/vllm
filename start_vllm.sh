@@ -98,9 +98,21 @@ fi
 
 echo "starting vLLM: model=$MODEL port=$PORT tp=$TP max_len=$MAX_MODEL_LEN kernels=$KERNEL_DIR"
 
-# -cc.mode=none: skip Dynamo (the extension is not fully compile-traceable yet).
-# FULL_DECODE_ONLY: capture the decode path as a cudagraph (worth ~1.33x); the
-#   --max-num-seqs cap keeps captured batches on the native decode path (M<=32).
+# Compilation mode. COMPILE=1 (default) runs full torch.compile + piecewise/full
+# cudagraphs; the ESDMAX backend is now compile-traceable (M-dependent dispatch is
+# behind an opaque custom op), which fuses the eager glue around the GEMM and lifts
+# single-stream decode 26.5 -> 30.3 (no MTP) / 55 -> ~67 (MTP). First start pays a
+# one-time ~5 min compile; it is cached under ~/.cache/vllm/torch_compile_cache, so
+# later starts with the same shapes are fast. Set COMPILE=0 to fall back to the old
+# eager path (-cc.mode=none + FULL_DECODE_ONLY) if a config ever fails to compile.
+COMPILE="${COMPILE:-1}"
+if [ "$COMPILE" = "1" ]; then
+    CC_ARGS=(-cc.mode=3 -cc.cudagraph_mode=FULL_AND_PIECEWISE)
+else
+    CC_ARGS=(-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY)
+fi
+echo "compilation: COMPILE=$COMPILE (${CC_ARGS[*]})"
+
 exec "$PY" -m vllm.entrypoints.openai.api_server \
     --model "$MODEL" \
     --port "$PORT" \
@@ -109,8 +121,7 @@ exec "$PY" -m vllm.entrypoints.openai.api_server \
     --max-num-seqs "$MAX_NUM_SEQS" \
     --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
     --gpu-memory-utilization "$GPU_MEM_UTIL" \
-    -cc.mode=none \
-    -cc.cudagraph_mode=FULL_DECODE_ONLY \
+    "${CC_ARGS[@]}" \
     "${SPEC_ARGS[@]}" \
     "$@"
 
