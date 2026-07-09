@@ -13,7 +13,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
-from .BlockScaledMMLinearKernel import FP8_RC_BY_KEY, ESDMAX_PROF, Fp8BlockScaledMMLinearKernel, TimeRecord
+from .BlockScaledMMLinearKernel import Fp8BlockScaledMMLinearKernel
 from .ScaledMMLinearKernel import FP8ScaledMMLinearLayerConfig
 
 logger = init_logger(__name__)
@@ -250,6 +250,81 @@ def _native_supports(
     return True, None
 
 
+@torch.library.custom_op("esdmax::block_scaled_apply", mutates_args=())
+def _esdmax_block_scaled_apply(
+    a_raw: torch.Tensor,
+    a_q: torch.Tensor,
+    a_s: torch.Tensor,
+    b: torch.Tensor,
+    b_s: torch.Tensor,
+    agm: int,
+    agk: int,
+    bgn: int,
+    bgk: int,
+    out_dtype: torch.dtype,
+    fused_enabled: bool,
+) -> torch.Tensor:
+    """Opaque FP8 block-scaled dispatch: fused decode -> native decode/prefill ->
+    triton fallback. Wrapped as a custom op so Dynamo does not trace the
+    M-dependent control flow (which would specialize the symbolic token dim to a
+    constant). Runs only on the torch.compile path; eager uses the methods below.
+    """
+    ops = torch.ops.r9700_fp8
+    n = int(b.shape[0])
+    k = int(b.shape[1])
+    m = a_q.numel() // k
+    s0, s1 = b.stride(0), b.stride(1)
+
+    if (
+        fused_enabled
+        and m <= 32
+        and a_raw.dtype in (torch.bfloat16, torch.float16)
+        and a_raw.is_contiguous()
+        and _supports_fused_quant(m, n, k, agm, agk, bgn, bgk)
+    ):
+        fused_op = getattr(ops, "block_scaled_quant_gemm_fp8", None)
+        if fused_op is not None:
+            out = torch.empty((m, n), device=a_raw.device, dtype=out_dtype)
+            try:
+                fused_op(a_raw, b, b_s, out, m, n, k, agm, agk, bgn, bgk, s0, s1)
+                return out
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+
+    if m <= 32 and _supports_decode(m, n, k, agm, agk, bgn, bgk):
+        dec = getattr(ops, "block_scaled_gemm_fp8", None)
+        if dec is not None:
+            out = torch.empty((m, n), device=a_q.device, dtype=out_dtype)
+            try:
+                dec(a_q, b, a_s, b_s, out, m, n, k, agm, agk, bgn, bgk, s0, s1)
+                return out
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+    elif m > 32 and _supports_prefill(m, n, k, agm, agk, bgn, bgk):
+        pre = getattr(ops, "block_scaled_gemm_fp8_prefill", None)
+        if pre is not None:
+            out = torch.empty((m, n), device=a_q.device, dtype=out_dtype)
+            try:
+                pre(a_q, b, a_s, b_s, out, m, n, k, agm, agk, bgn, bgk, s0, s1)
+                return out
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+
+    return torch.ops.vllm.w8a8_triton_block_scaled_mm_func(
+        a_q, b, a_s, b_s, [bgn, bgk], out_dtype
+    )
+
+
+@_esdmax_block_scaled_apply.register_fake
+def _esdmax_block_scaled_apply_fake(
+    a_raw, a_q, a_s, b, b_s, agm, agk, bgn, bgk, out_dtype, fused_enabled
+):
+    n = b.shape[0]
+    k = b.shape[1]
+    m = a_q.numel() // k
+    return a_q.new_empty((m, n), dtype=out_dtype)
+
+
 class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
     apply_input_quant = True
 
@@ -309,6 +384,7 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
     def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
         super().__init__(config)
         self.use_triton = False
+        self._fused_quant = _fused_quant_enabled()
         self._native_support_cache = {}
         self._debug_logged_shapes = set()
         N, K = config.weight_shape
@@ -397,10 +473,6 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
             )
         return getattr(torch.ops.r9700_fp8, "supports_block_scaled_gemm_fp8", None)
 
-    def _set_profile_call_type(self, call_type: str) -> None:
-        if ESDMAX_PROF and self.current_rc is not None:
-            self.current_rc.call_type = call_type
-
     def _apply_fused_quant_gemm(
         self,
         A: torch.Tensor,
@@ -485,7 +557,6 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
                 call_type,
             )
 
-        self._set_profile_call_type(call_type)
         output = torch.empty((M, N), device=A.device, dtype=self.config.out_dtype)
         try:
             native_start = time.perf_counter() if debug else 0.0
@@ -559,10 +630,6 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         bias: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        if ESDMAX_PROF:
-            t0 = time.perf_counter_ns()
-            self.current_rc = None
-
         out_dtype = self.config.out_dtype
         params = self._get_layer_params(layer)
         weight = params.weight
@@ -579,82 +646,58 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         N, K = weight.shape
         output_shape = [*x.shape[:-1], N]
 
-        if ESDMAX_PROF:
-            key = (
-                f"{self.name}_{self.weight_group_shape.row}x"
-                f"{self.weight_group_shape.col}_W{tuple(weight.shape)}_{M}"
-            )
-            self.current_rc = FP8_RC_BY_KEY.get(key)
-            if self.current_rc is None:
-                self.current_rc = TimeRecord()
-                self.current_rc.key = key
-                FP8_RC_BY_KEY[key] = self.current_rc
-            t1 = time.perf_counter_ns()
-
         activation_group_shape = self.config.activation_quant_key.scale.group_shape
         weight_group_shape = self.config.weight_quant_key.scale.group_shape
-        output = self._apply_fused_quant_gemm(
-            input_2d,
-            weight,
-            weight_scale,
-            M,
-            N,
-            K,
-            activation_group_shape,
-            weight_group_shape,
-        )
 
-        if output is not None:
-            if ESDMAX_PROF:
-                t2 = t1
-                t3 = time.perf_counter_ns()
-        else:
-            self._set_profile_call_type("fallback_quant_plus_gemm")
+        if torch.compiler.is_compiling():
+            # torch.compile-safe path: the M-dependent kernel dispatch lives in an
+            # opaque custom op so Dynamo does not specialize the symbolic token
+            # dim. Activation quant (itself an opaque op) runs unconditionally;
+            # under cudagraph its launch is free and the fused decode kernel still
+            # re-quantizes from input_2d, so q_input is only used by the
+            # prefill / native-decode / triton branches.
             q_input, input_scale = self.quant_fp8(
                 input_2d, input_scale, scale_up, use_triton=self.use_triton
             )
-            if ESDMAX_PROF:
-                t2 = time.perf_counter_ns()
-            output = self.apply_block_scaled_mm(
-                A=q_input,
-                B=weight,
-                As=input_scale,
-                Bs=weight_scale,
+            output = torch.ops.esdmax.block_scaled_apply(
+                input_2d,
+                q_input,
+                input_scale,
+                weight,
+                weight_scale,
+                activation_group_shape.row,
+                activation_group_shape.col,
+                weight_group_shape.row,
+                weight_group_shape.col,
+                out_dtype,
+                self._fused_quant,
             )
-            if ESDMAX_PROF:
-                t3 = time.perf_counter_ns()
+        else:
+            output = self._apply_fused_quant_gemm(
+                input_2d,
+                weight,
+                weight_scale,
+                M,
+                N,
+                K,
+                activation_group_shape,
+                weight_group_shape,
+            )
+            if output is None:
+                q_input, input_scale = self.quant_fp8(
+                    input_2d, input_scale, scale_up, use_triton=self.use_triton
+                )
+                output = self.apply_block_scaled_mm(
+                    A=q_input,
+                    B=weight,
+                    As=input_scale,
+                    Bs=weight_scale,
+                )
 
         if bias is not None:
             output = output + bias
 
-        output = output.to(dtype=out_dtype).view(*output_shape)
-        if ESDMAX_PROF:
-            t4 = time.perf_counter_ns()
-            self.current_rc.total_ns += t4 - t0
-            self.current_rc.calls += 1
-            self.current_rc.intput_view_total_ns += t1 - t0
-            self.current_rc.quant_total_ns += t2 - t1
-            self.current_rc.apply_total_ns += t3 - t2
-            self.current_rc.tooutput_total_ns += t4 - t3
-
-            if self.current_rc.calls % 10000 == 0:
-                print("\n=== FP8 apply_weights profile ===")
-                for key, val in FP8_RC_BY_KEY.items():
-                    print(
-                        f"{key}: "
-                        f"call_type={val.call_type} "
-                        f"calls={val.calls} "
-                        f"total_ms={val.total_ns / 1e6:.3f} "
-                        f"avg_us={val.total_ns / val.calls / 1e3:.3f} "
-                        f"intput_view_total_ms="
-                        f"{val.intput_view_total_ns / 1e6:.3f} "
-                        f"quant_total_ms={val.quant_total_ns / 1e6:.3f} "
-                        f"apply_total_ms={val.apply_total_ns / 1e6:.3f} "
-                        f"tooutput_total_ms="
-                        f"{val.tooutput_total_ns / 1e6:.3f} "
-                    )
-
-        return output
+        return output.to(dtype=out_dtype).view(*output_shape)
 
     def apply_block_scaled_mm(
         self,
@@ -670,19 +713,7 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         activation_group_shape = self.config.activation_quant_key.scale.group_shape
         weight_group_shape = self.config.weight_quant_key.scale.group_shape
 
-        if ESDMAX_PROF and self.current_rc is None:
-            key = (
-                f"{self.name}_{self.weight_group_shape.row}x"
-                f"{self.weight_group_shape.col}_W{tuple(B.shape)}_{M}"
-            )
-            self.current_rc = FP8_RC_BY_KEY.get(key)
-            if self.current_rc is None:
-                self.current_rc = TimeRecord()
-                self.current_rc.key = key
-                FP8_RC_BY_KEY[key] = self.current_rc
-
         def fallback(reason: str) -> torch.Tensor:
-            self._set_profile_call_type("triton_fallback")
             return _fallback_with_reason(
                 reason,
                 A,
@@ -770,7 +801,6 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
                 call_type,
             )
 
-        self._set_profile_call_type(call_type)
         try:
             native_start = time.perf_counter() if debug else 0.0
             output = torch.empty((M, N), device=A.device, dtype=self.config.out_dtype)
