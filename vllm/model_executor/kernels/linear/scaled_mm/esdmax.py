@@ -250,6 +250,21 @@ def _native_supports(
     return True, None
 
 
+# Per-shape decode grid.x cap (ESDMAX_FP8_XBLOCKS), keyed by (N, K) weight shape.
+# Hardcoded for Qwen3.6-27B TP=2 on THIS card (R9700, gfx1201): each value is the
+# cap that minimised that shape's cold-DRAM GEMV time in the sweep. No single
+# constant suits every shape (the K=5120 shapes want ~10, the ntiles_n=40 shapes
+# want ~14), so the backend passes the per-shape value into the fused decode op.
+# 0 (the default for unlisted shapes) lets the kernel pick its own fallback (10).
+_ESDMAX_XBLOCKS: dict[tuple[int, int], int] = {
+    (17408, 5120): 10,  # gate_up_proj
+    (8192, 5120): 10,   # gdn_in_proj
+    (7168, 5120): 8,    # attn_qkv
+    (5120, 8704): 14,   # down_proj
+    (5120, 3072): 14,   # out_proj
+}
+
+
 @torch.library.custom_op("esdmax::block_scaled_apply", mutates_args=())
 def _esdmax_block_scaled_apply(
     a_raw: torch.Tensor,
@@ -263,6 +278,7 @@ def _esdmax_block_scaled_apply(
     bgk: int,
     out_dtype: torch.dtype,
     fused_enabled: bool,
+    xblocks: int,
 ) -> torch.Tensor:
     """Opaque FP8 block-scaled dispatch: fused decode -> native decode/prefill ->
     triton fallback. Wrapped as a custom op so Dynamo does not trace the
@@ -286,7 +302,8 @@ def _esdmax_block_scaled_apply(
         if fused_op is not None:
             out = torch.empty((m, n), device=a_raw.device, dtype=out_dtype)
             try:
-                fused_op(a_raw, b, b_s, out, m, n, k, agm, agk, bgn, bgk, s0, s1)
+                fused_op(a_raw, b, b_s, out, m, n, k, agm, agk, bgn, bgk, s0, s1,
+                         xblocks)
                 return out
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
@@ -317,7 +334,7 @@ def _esdmax_block_scaled_apply(
 
 @_esdmax_block_scaled_apply.register_fake
 def _esdmax_block_scaled_apply_fake(
-    a_raw, a_q, a_s, b, b_s, agm, agk, bgn, bgk, out_dtype, fused_enabled
+    a_raw, a_q, a_s, b, b_s, agm, agk, bgn, bgk, out_dtype, fused_enabled, xblocks
 ):
     n = b.shape[0]
     k = b.shape[1]
@@ -388,10 +405,14 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         self._native_support_cache = {}
         self._debug_logged_shapes = set()
         N, K = config.weight_shape
+        # Resolve the per-shape decode grid.x cap once, here, so the hot path
+        # never does a dict lookup (host overhead gates single-stream decode).
+        self._xb = _ESDMAX_XBLOCKS.get((int(N), int(K)), 0)
         logger.debug(
-            "Selected EsdmaxRocmFp8BlockScaledMMKernel for shape N=%s,K=%s",
+            "Selected EsdmaxRocmFp8BlockScaledMMKernel for shape N=%s,K=%s xblocks=%s",
             N,
             K,
+            self._xb,
         )
 
     _logged_layout_keys: set[tuple] = set()
@@ -575,6 +596,7 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
                 weight_group_shape.col,
                 B.stride(0),
                 B.stride(1),
+                self._xb,
             )
             _maybe_sync()
             native_elapsed_ms = (
@@ -671,6 +693,7 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
                 weight_group_shape.col,
                 out_dtype,
                 self._fused_quant,
+                self._xb,
             )
         else:
             output = self._apply_fused_quant_gemm(
