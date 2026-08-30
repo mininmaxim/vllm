@@ -265,11 +265,17 @@ _ESDMAX_XBLOCKS: dict[tuple[int, int], int] = {
 }
 
 
+# Per-layer activation quantizers, addressed by an integer handle so the opaque
+# custom op below can reach them without taking an nn.Module in its signature
+# (custom-op args must be plain types for Dynamo).
+_QUANT_HANDLES: list[tuple] = []
+
+
 @torch.library.custom_op("esdmax::block_scaled_apply", mutates_args=())
 def _esdmax_block_scaled_apply(
     a_raw: torch.Tensor,
-    a_q: torch.Tensor,
-    a_s: torch.Tensor,
+    input_scale: torch.Tensor | None,
+    scale_up: torch.Tensor | None,
     b: torch.Tensor,
     b_s: torch.Tensor,
     agm: int,
@@ -279,16 +285,24 @@ def _esdmax_block_scaled_apply(
     out_dtype: torch.dtype,
     fused_enabled: bool,
     xblocks: int,
+    qhandle: int,
 ) -> torch.Tensor:
     """Opaque FP8 block-scaled dispatch: fused decode -> native decode/prefill ->
     triton fallback. Wrapped as a custom op so Dynamo does not trace the
     M-dependent control flow (which would specialize the symbolic token dim to a
     constant). Runs only on the torch.compile path; eager uses the methods below.
+
+    Activation quant happens *here*, lazily: the fused decode kernel quantizes
+    from a_raw internally, so on that path (every decode call) no separate quant
+    kernel runs at all. Only the fallback branches need q_input, and they pay for
+    it themselves. Hoisting the quant to the caller instead cost a measured
+    0.54 ms/token -- 256 wasted per_token_group_quant launches whose output the
+    fused kernel then ignored.
     """
     ops = torch.ops.r9700_fp8
     n = int(b.shape[0])
     k = int(b.shape[1])
-    m = a_q.numel() // k
+    m = a_raw.numel() // k
     s0, s1 = b.stride(0), b.stride(1)
 
     if (
@@ -307,6 +321,9 @@ def _esdmax_block_scaled_apply(
                 return out
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
+
+    quant_fp8, use_triton = _QUANT_HANDLES[qhandle]
+    a_q, a_s = quant_fp8(a_raw, input_scale, scale_up, use_triton=use_triton)
 
     if m <= 32 and _supports_decode(m, n, k, agm, agk, bgn, bgk):
         dec = getattr(ops, "block_scaled_gemm_fp8", None)
@@ -334,12 +351,13 @@ def _esdmax_block_scaled_apply(
 
 @_esdmax_block_scaled_apply.register_fake
 def _esdmax_block_scaled_apply_fake(
-    a_raw, a_q, a_s, b, b_s, agm, agk, bgn, bgk, out_dtype, fused_enabled, xblocks
+    a_raw, input_scale, scale_up, b, b_s, agm, agk, bgn, bgk, out_dtype,
+    fused_enabled, xblocks, qhandle
 ):
     n = b.shape[0]
     k = b.shape[1]
-    m = a_q.numel() // k
-    return a_q.new_empty((m, n), dtype=out_dtype)
+    m = a_raw.numel() // k
+    return a_raw.new_empty((m, n), dtype=out_dtype)
 
 
 class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
@@ -408,6 +426,9 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         # Resolve the per-shape decode grid.x cap once, here, so the hot path
         # never does a dict lookup (host overhead gates single-stream decode).
         self._xb = _ESDMAX_XBLOCKS.get((int(N), int(K)), 0)
+        # Handle for the opaque op to reach this layer's activation quantizer.
+        self._qh = len(_QUANT_HANDLES)
+        _QUANT_HANDLES.append((self.quant_fp8, self.use_triton))
         logger.debug(
             "Selected EsdmaxRocmFp8BlockScaledMMKernel for shape N=%s,K=%s xblocks=%s",
             N,
@@ -674,17 +695,13 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         if torch.compiler.is_compiling():
             # torch.compile-safe path: the M-dependent kernel dispatch lives in an
             # opaque custom op so Dynamo does not specialize the symbolic token
-            # dim. Activation quant (itself an opaque op) runs unconditionally;
-            # under cudagraph its launch is free and the fused decode kernel still
-            # re-quantizes from input_2d, so q_input is only used by the
-            # prefill / native-decode / triton branches.
-            q_input, input_scale = self.quant_fp8(
-                input_2d, input_scale, scale_up, use_triton=self.use_triton
-            )
+            # dim. Activation quant now happens inside that op, lazily -- the fused
+            # decode kernel quantizes from input_2d itself, so decode runs no
+            # separate quant kernel at all.
             output = torch.ops.esdmax.block_scaled_apply(
                 input_2d,
-                q_input,
                 input_scale,
+                scale_up,
                 weight,
                 weight_scale,
                 activation_group_shape.row,
@@ -694,6 +711,7 @@ class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
                 out_dtype,
                 self._fused_quant,
                 self._xb,
+                self._qh,
             )
         else:
             output = self._apply_fused_quant_gemm(

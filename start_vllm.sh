@@ -65,7 +65,7 @@ export SAFETENSORS_FAST_GPU="${SAFETENSORS_FAST_GPU:-1}"
 # 65536 B hardware limit at head_dim=256; it survives eager but crashes under
 # cudagraph capture. Measured to cost nothing at decode, so leave it off.
 export VLLM_ROCM_USE_AITER=1
-export VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION=0
+export VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION="${VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION:-0}"
 export VLLM_USE_AITER_SAMPLER=0
 export VLLM_ROCM_USE_SIMPLE_DEADLOCK_AVOIDANCE=1
 unset  VLLM_ROCM_USE_AITER_DEADLOCK_AVOIDANCE 2>/dev/null || true
