@@ -53,8 +53,7 @@ Full write-up of the engineering (including the wrong turns): see
 
 | file | change |
 |---|---|
-| `vllm/model_executor/kernels/linear/scaled_mm/esdmax.py` | the FP8 backend; M-dependent dispatch wrapped in the opaque `esdmax::block_scaled_apply` custom op so it is torch.compile-traceable (eager path unchanged, gated on `torch.compiler.is_compiling()`) |
-| `vllm/model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py` | profiling hooks |
+| `vllm/model_executor/kernels/linear/fp8/esdmax.py` | the FP8 backend; M-dependent dispatch wrapped in the opaque `esdmax::block_scaled_apply` custom op so it is torch.compile-traceable (eager path unchanged, gated on `torch.compiler.is_compiling()`) |
 | `vllm/compilation/backends.py` | fix `_decompose_size_nodes` for `x.size(dim)` / nested size uses (independent bug, upstreamable) |
 | `vllm/platforms/rocm.py`, `vllm/_aiter_ops.py`, GDN / warmup / sampler | in-progress ROCm plumbing |
 
