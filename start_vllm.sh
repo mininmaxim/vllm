@@ -35,12 +35,15 @@ SPEC_TOKENS="${SPEC_TOKENS:-3}"
 # max_num_scheduled_tokens warning and helps prefill chunks).
 MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-8192}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.92}"
-KERNEL_DIR="${KERNEL_DIR:-/opt/ai/tests/kernels/gfx1201}"
-# ROCm 10.2 stack lives in pvenv102 (torch 2.16+rocm10.2, triton-rocm pinned to
-# 3.8.0 because 3.9 drops tl.make_block_ptr used by the GDN kernels, vLLM 0.28,
-# ESDMAX rebuilt). The in-tree vllm/*.so and the ESDMAX .so are built for this
-# torch; to go back to pvenv10 restore them from /opt/ai/backup-rocm10.0-so first.
-VENV="${VENV:-/opt/ai/pvenv102}"
+# Stack after the Ubuntu 26.04 upgrade (2026-12-19): pvenv314 = Python 3.14,
+# torch 2.16+rocm10.2, triton-rocm 3.9, this vLLM merged with upstream main.
+# The ESDMAX .so is CPython-version specific; the 3.14 build lives in py314/
+# (build: cd /opt/ai/tests/kernels/gfx1201 && $VENV/bin/python setup.py \
+#   build_ext --build-lib py314 --build-temp build/temp-py314).
+# Old stack for comparison: VENV=/opt/ai/pvenv102 KERNEL_DIR=/opt/ai/tests/kernels/gfx1201
+# with the /opt/ai/vllm checkout (branch esdmax-r9700-fp8).
+VENV="${VENV:-/opt/ai/pvenv314}"
+KERNEL_DIR="${KERNEL_DIR:-/opt/ai/tests/kernels/gfx1201/py314}"
 
 PY="$VENV/bin/python3"
 [ -x "$PY" ] || { echo "error: python not found at $PY (set VENV=...)" >&2; exit 1; }
