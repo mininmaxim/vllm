@@ -11,11 +11,12 @@
 #
 # Overridable knobs (env):
 #   MODEL, PORT, TP, MAX_MODEL_LEN, MAX_NUM_SEQS, MAX_BATCHED_TOKENS,
-#   GPU_MEM_UTIL, SPEC_TOKENS, KERNEL_DIR, VENV
+#   GPU_MEM_UTIL, SPEC_TOKENS, KERNEL_DIR, VENV, REASONING_EFFORT,
+#   GEN_CONFIG_OVERRIDE
 set -euo pipefail
 
 # ---- knobs -----------------------------------------------------------------
-MODEL="${MODEL:-Qwen/Qwen3.6-27B-FP8}"
+MODEL="${MODEL:-Qwen/Qwen3.8-27B-FP8}"
 PORT="${PORT:-8000}"
 TP="${TP:-2}"
 # Model's full context (256K). vLLM allocates KV cache on demand per actual
@@ -35,10 +36,51 @@ SPEC_TOKENS="${SPEC_TOKENS:-3}"
 MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-8192}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.92}"
 KERNEL_DIR="${KERNEL_DIR:-/opt/ai/tests/kernels/gfx1201}"
-VENV="${VENV:-/opt/ai/pvenv}"
+# ROCm 10.2 stack lives in pvenv102 (torch 2.16+rocm10.2, triton-rocm pinned to
+# 3.8.0 because 3.9 drops tl.make_block_ptr used by the GDN kernels, vLLM 0.28,
+# ESDMAX rebuilt). The in-tree vllm/*.so and the ESDMAX .so are built for this
+# torch; to go back to pvenv10 restore them from /opt/ai/backup-rocm10.0-so first.
+VENV="${VENV:-/opt/ai/pvenv102}"
 
 PY="$VENV/bin/python3"
 [ -x "$PY" ] || { echo "error: python not found at $PY (set VENV=...)" >&2; exit 1; }
+
+# ROCm 10 ships as pip wheels inside the venv; torch finds most libs via RPATH,
+# but the ESDMAX .so and RCCL need the rocm-sdk lib dir on LD_LIBRARY_PATH.
+ROCM_SDK_LIB="$("$PY" -m rocm_sdk path --root 2>/dev/null)/lib"
+if [ -d "$ROCM_SDK_LIB" ]; then
+    export LD_LIBRARY_PATH="$ROCM_SDK_LIB:${LD_LIBRARY_PATH:-}"
+fi
+# vLLM's native ROCm paged-attention kernel (kernel_paged_attention_2d) memory-
+# faults on ROCm 10 during cudagraph capture at head_dim=256; the Triton
+# attention backend is correct and costs nothing (~0.16 ms/token). Override with
+# ATTENTION_BACKEND= if a future ROCm fixes the native kernel.
+ATTENTION_BACKEND="${ATTENTION_BACKEND:-TRITON_ATTN}"
+# Qwen3.x is a reasoning model: it emits a <think>...</think> trace before the
+# answer. The qwen3 reasoning parser separates that into the chat response's
+# reasoning_content field, keeping content clean (thinking still happens).
+REASONING_PARSER="${REASONING_PARSER:-qwen3}"
+# Tool/function calling (needed by coding agents like OpenCode that send tool
+# defs with tool_choice=auto). qwen3_xml matches Qwen3.8's <function=...> XML
+# tool-call format and avoids the "!!!!" infinite-stream bug that qwen3_coder
+# hits on long tool inputs; hermes is the older JSON format and can mis-parse.
+TOOL_CALL_PARSER="${TOOL_CALL_PARSER:-qwen3_xml}"
+# Qwen3.8's chat template defaults reasoning_effort to 'xhigh', which prepends a
+# "think carefully, validate assumptions" preamble and yields long traces that
+# sometimes run away into an empty final answer. 'medium' injects no preamble at
+# all (the template only adds text for xhigh and low) and is the safer default;
+# the xhigh empty-answer reports are a small sample. Clients can still override
+# per request via chat_template_kwargs -- request values win over this default.
+# Set REASONING_EFFORT= (empty) to fall back to the template's own default.
+REASONING_EFFORT="${REASONING_EFFORT:-medium}"
+# Qwen3.8's recommended sampling: temperature 1.0, top_p 0.95, top_k 20, and no
+# repetition penalty. The checkpoint's generation_config.json already carries the
+# first three; pinning them here keeps server defaults stable across checkpoints.
+# Note: presence_penalty is not settable this way -- vLLM only maps temperature,
+# top_k, top_p, min_p, repetition_penalty and max_new_tokens out of the
+# generation config -- but its vLLM default is already the wanted 0.0.
+GEN_CONFIG_DEFAULT='{"temperature":1.0,"top_p":0.95,"top_k":20,"repetition_penalty":1.0}'
+GEN_CONFIG_OVERRIDE="${GEN_CONFIG_OVERRIDE:-$GEN_CONFIG_DEFAULT}"
 [ -d "$KERNEL_DIR" ] || { echo "error: kernel dir not found: $KERNEL_DIR" >&2; exit 1; }
 if ! ls "$KERNEL_DIR"/r9700_fp8_gfx1201*.so >/dev/null 2>&1; then
     echo "error: no built kernel (.so) in $KERNEL_DIR." >&2
@@ -51,6 +93,18 @@ export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0,1}"
 export ROCR_VISIBLE_DEVICES="${ROCR_VISIBLE_DEVICES:-0,1}"
 export GPU_MAX_HW_QUEUES=1        # serialize HW queues (deadlock avoidance)
 export NCCL_PROTO=Simple          # avoids the TP all-reduce deadlock on this box
+# On the H13SAE-MF both cards share a root complex, so RCCL picks P2P/IPC. That
+# costs ~1.3 GiB VRAM per card (KV cache 9.0 -> 7.7 GiB, too small for the 256K
+# default context) and measured no faster than SHM (55.5 / 181 tok/s either way).
+# Set NCCL_P2P_DISABLE=0 to get P2P back (then lower MAX_MODEL_LEN to <=224000).
+export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
+# RCCL in ROCm 10.2 defaults to 32-64 collective/P2P channels for two GPUs (10.0
+# used 2); their buffers hold ~2.5 GiB VRAM per card before vLLM allocates
+# anything, which no longer leaves room for the 256K-context KV cache. Capping the
+# P2P channels is what frees the memory (2.5 -> 0.5 GiB).
+export NCCL_MAX_NCHANNELS="${NCCL_MAX_NCHANNELS:-2}"
+export NCCL_MAX_P2P_NCHANNELS="${NCCL_MAX_P2P_NCHANNELS:-2}"
+export NCCL_MIN_P2P_NCHANNELS="${NCCL_MIN_P2P_NCHANNELS:-1}"
 
 # Zero-risk ROCm launch/load tweaks. Measured to NOT change decode throughput
 # here (the decode path is a captured cudagraph, so there is no per-op launch
@@ -98,6 +152,16 @@ fi
 
 echo "starting vLLM: model=$MODEL port=$PORT tp=$TP max_len=$MAX_MODEL_LEN kernels=$KERNEL_DIR"
 
+CHAT_KWARGS_ARGS=()
+if [ -n "$REASONING_EFFORT" ]; then
+    CHAT_KWARGS_ARGS=(--default-chat-template-kwargs "{\"reasoning_effort\":\"$REASONING_EFFORT\"}")
+fi
+GEN_CONFIG_ARGS=()
+if [ -n "$GEN_CONFIG_OVERRIDE" ]; then
+    GEN_CONFIG_ARGS=(--override-generation-config "$GEN_CONFIG_OVERRIDE")
+fi
+echo "sampling: reasoning_effort=${REASONING_EFFORT:-<template default>} gen_config=${GEN_CONFIG_OVERRIDE:-<model default>}"
+
 # Compilation mode. COMPILE=1 (default) runs full torch.compile + piecewise/full
 # cudagraphs; the ESDMAX backend is now compile-traceable (M-dependent dispatch is
 # behind an opaque custom op), which fuses the eager glue around the GEMM and lifts
@@ -121,6 +185,12 @@ exec "$PY" -m vllm.entrypoints.openai.api_server \
     --max-num-seqs "$MAX_NUM_SEQS" \
     --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
     --gpu-memory-utilization "$GPU_MEM_UTIL" \
+    --attention-backend "$ATTENTION_BACKEND" \
+    --reasoning-parser "$REASONING_PARSER" \
+    --enable-auto-tool-choice \
+    --tool-call-parser "$TOOL_CALL_PARSER" \
+    "${CHAT_KWARGS_ARGS[@]}" \
+    "${GEN_CONFIG_ARGS[@]}" \
     "${CC_ARGS[@]}" \
     "${SPEC_ARGS[@]}" \
     "$@"

@@ -158,6 +158,8 @@ def _load_r9700_gdn_extension() -> bool:
 
 @functools.cache
 def _get_r9700_flat_gdn_decode_op():
+    if os.environ.get("R9700_GDN_DISABLE") == "1":
+        return None
     if not _load_r9700_gdn_extension():
         return None
     try:
