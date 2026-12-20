@@ -670,6 +670,7 @@ class RocmPlatform(Platform):
         "modelopt_mxfp8",
         "modelopt_mixed",
         "modelopt_int8",
+        "fractional_q4",
         "fp8_per_tensor",
         "fp8_per_block",
         "fp8_per_channel",

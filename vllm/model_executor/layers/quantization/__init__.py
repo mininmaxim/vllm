@@ -23,6 +23,7 @@ QuantizationMethods = Literal[
     "modelopt_mxfp8",
     "modelopt_int8",
     "modelopt_mixed",
+    "fractional_q4",
     "auto_gptq",
     "gptq",
     "gptq_marlin",
@@ -147,6 +148,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     from .experts_int8 import ExpertsInt8Config
     from .fbgemm_fp8 import FBGEMMFp8Config
     from .fp8 import Fp8Config
+    from .fractional_q4 import FractionalQ4Config
     from .humming import HummingConfig
     from .inc import INCConfig
     from .modelopt import (
@@ -174,6 +176,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "modelopt_mxfp8": ModelOptMxFp8Config,
         "modelopt_int8": ModelOptInt8Config,
         "modelopt_mixed": ModelOptMixedPrecisionConfig,
+        "fractional_q4": FractionalQ4Config,
         "auto_gptq": AutoGPTQConfig,
         "gptq": AutoGPTQConfig,
         "gptq_marlin": AutoGPTQConfig,
