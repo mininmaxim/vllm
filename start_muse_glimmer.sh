@@ -2,7 +2,10 @@
 # Muse Glimmer 1.5 30B INT4 (fractional_q4, W4A8) on 2x R9700 through the ESDMAX
 # integer-WMMA kernels. Thin wrapper over start_vllm.sh: same ROCm/RCCL setup,
 # model-specific defaults here. Every variable can be overridden from the env.
-#   DRAFT_TOKENS=0   disable DFlash-2 speculative decoding
+#   DRAFT_TOKENS=N   DFlash-2 draft length. The target verifies N+1 tokens per
+#                    step while about 3 are accepted, so short drafts win:
+#                    5 (default) is within 2% of the best single stream, 3 is
+#                    the fastest for 8 streams, 0 turns the drafter off.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -20,7 +23,7 @@ export SPEC_TOKENS=0   # the Qwen MTP head does not apply; DFlash-2 is set below
 export ESDMAX_FQ4_W4A16_ON_INT8="${ESDMAX_FQ4_W4A16_ON_INT8:-1}"
 
 DRAFT_MODEL="${DRAFT_MODEL:-meta-models/Muse-Glimmer-1.5-30B-INT4-assistant}"
-DRAFT_TOKENS="${DRAFT_TOKENS:-15}"
+DRAFT_TOKENS="${DRAFT_TOKENS:-5}"
 EXTRA=()
 if [ "$DRAFT_TOKENS" -gt 0 ]; then
     EXTRA+=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$DRAFT_MODEL\",\"num_speculative_tokens\":$DRAFT_TOKENS}")

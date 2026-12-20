@@ -51,6 +51,8 @@ _UNQUANTIZED = ("vision", "kernel_projection", "hidden_projection")
 # One wave of the native kernel owns 16 output rows; it is built for groups of 256.
 _TILE_N = 16
 _NATIVE_GROUP = 256
+# Rows dequantized at once when a whole weight is expanded at load.
+_DEQUANT_ROWS = 2048
 # Run W4A16 modules (the drafter) with INT8 activations too, so they also use
 # the integer kernel instead of dequantized weights.
 _W4A16_ON_INT8 = os.getenv("ESDMAX_FQ4_W4A16_ON_INT8", "0") == "1"
@@ -73,6 +75,25 @@ def _dequantize(
     scale, shift = scale.float().unsqueeze(-1), shift.float().unsqueeze(-1)
     w = (q + shift) * scale if shift_is_offset else q * scale + shift
     return w.flatten(-2).to(dtype)
+
+
+def _dequantize_weight(
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    group: int,
+    dtype: torch.dtype,
+    shift_is_offset: bool = True,
+) -> torch.Tensor:
+    """`_dequantize` of a whole `[N, K/2]` weight, a slab of rows at a time so
+    the fp32 intermediates stay small next to an almost full device."""
+    out = packed.new_empty((packed.shape[0], packed.shape[1] * 2), dtype=dtype)
+    for i in range(0, packed.shape[0], _DEQUANT_ROWS):
+        rows = slice(i, i + _DEQUANT_ROWS)
+        out[rows] = _dequantize(
+            packed[rows], scale[rows], shift[rows], group, dtype, shift_is_offset
+        )
+    return out
 
 
 def _quantize_act(x: torch.Tensor) -> torch.Tensor:
@@ -199,7 +220,7 @@ class FractionalQ4LinearMethod(LinearMethodBase):
             replace_parameter(layer, "weight_packed", tiles)
             replace_parameter(layer, "weight_scale", so)
         else:
-            weight = _dequantize(
+            weight = _dequantize_weight(
                 packed, scale, offset, self.quant_config.group_size, layer.params_dtype
             )
             layer.weight = torch.nn.Parameter(weight, requires_grad=False)
@@ -329,7 +350,7 @@ class FractionalQ4Config(QuantizationConfig):
             parts = pending.setdefault(module, {})
             parts[leaf] = tensor
             if {"weight_packed", "weight_scale", "weight_min"} <= parts.keys():
-                weight = _dequantize(
+                weight = _dequantize_weight(
                     parts["weight_packed"],
                     parts["weight_scale"],
                     parts["weight_min"],
