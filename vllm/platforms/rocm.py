@@ -1267,6 +1267,14 @@ class RocmPlatform(Platform):
         return any(gfx in _GCN_ARCH for gfx in ["gfx95", "gfx1250"])
 
     @classmethod
+    def get_moe_backends(cls):
+        from vllm.model_executor.layers.fused_moe.experts.esdmax_fp8_moe import (
+            EsdmaxFp8Experts,
+        )
+
+        return {"esdmax_fp8": EsdmaxFp8Experts}
+
+    @classmethod
     def supports_fp8(cls) -> bool:
         return on_cdna() or on_rdna()
 
