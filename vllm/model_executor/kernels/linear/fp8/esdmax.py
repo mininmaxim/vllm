@@ -362,6 +362,7 @@ def _esdmax_block_scaled_apply_fake(
 
 
 class EsdmaxRocmFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
+    backend = "triton"
     apply_input_quant = True
 
     @classmethod
