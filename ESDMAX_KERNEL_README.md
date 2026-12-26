@@ -1,6 +1,10 @@
 # ESDMAX — FP8 inference for AMD Radeon AI PRO R9700 (RDNA4 / gfx1201)
 
-This branch (`esdmax-r9700-fp8`) is a fork of vLLM that adds a working **FP8
+> **Running a model?** Launch scripts, settings and current speeds are in
+> [`ESDMAX_MODELS.md`](ESDMAX_MODELS.md). The figures below are from the first version
+> of the kernel.
+
+This fork of vLLM adds a working **FP8
 block-scaled GEMM backend** for the AMD Radeon AI PRO R9700 (gfx1201, RDNA4).
 Stock vLLM has no FP8 kernel for this card and silently falls back to Triton /
 FP32, giving ~6–7 tok/s. With the custom kernels + MTP + batching this reaches
@@ -76,9 +80,10 @@ export ESDMAX_FP8_KERNEL_DIR=$PWD
 ### 2. Install this vLLM fork
 
 ```bash
-git clone -b esdmax-r9700-fp8 https://github.com/mininmaxim/vllm
+git clone -b main https://github.com/mininmaxim/vllm
 cd vllm
-VLLM_USE_PRECOMPILED=1 pip install -e . --torch-backend=auto
+# in a venv that already has the ROCm build of torch
+VLLM_TARGET_DEVICE=rocm pip install --no-build-isolation --no-deps -e .
 ```
 
 ### 3. Start the server

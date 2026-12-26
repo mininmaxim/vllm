@@ -1,4 +1,7 @@
 <!-- markdownlint-disable MD001 MD041 -->
+> **Fork for 2x AMD Radeon AI PRO R9700.** Which models we run and how to start them:
+> [`ESDMAX_MODELS.md`](ESDMAX_MODELS.md).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">
