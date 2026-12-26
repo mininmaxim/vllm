@@ -149,6 +149,7 @@ if TYPE_CHECKING:
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
+    VLLM_ROCM_BLOCKING_SYNC: bool = False
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
@@ -377,6 +378,7 @@ if TYPE_CHECKING:
     VLLM_PROCESS_NAME_PREFIX: str = "VLLM"
     VLLM_USE_SIMPLE_KV_OFFLOAD: bool = False
     VLLM_USE_SPINLOOP_EXT: bool = False
+    VLLM_SHM_BUSY_SLEEP: bool = False
     VLLM_SKIP_VERSION_SUFFIX: bool = False
 
 
@@ -1385,6 +1387,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # models Default: 1024;
     "VLLM_RESIDUAL_SP_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "1024")
+    ),
+    # If set to 1, HIP waits sleep until the GPU signals instead of spinning a core.
+    "VLLM_ROCM_BLOCKING_SYNC": lambda: bool(
+        int(os.getenv("VLLM_ROCM_BLOCKING_SYNC", "0"))
     ),
     # Disable aiter ops unless specifically enabled.
     # Acts as a parent switch to enable the rest of the other operations.
@@ -2563,6 +2569,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If set to 1, use Python spinloop extension to poll in a more efficient
     # way when using the mp backend.
     "VLLM_USE_SPINLOOP_EXT": lambda: bool(int(os.getenv("VLLM_USE_SPINLOOP_EXT", "0"))),
+    # If set to 1, shared memory readers sleep up to 1 ms at a time while waiting for
+    # the next message instead of spinning: less CPU use, slightly slower wake-up.
+    "VLLM_SHM_BUSY_SLEEP": lambda: bool(int(os.getenv("VLLM_SHM_BUSY_SLEEP", "0"))),
     # Comma-separated GPU_BDF=NIC_BDF pairs for RDMA NIC selection.
     # Must be set together with VLLM_NIC_SELECTION_VARS.
     "VLLM_GPU_NIC_PCIE_MAPPING": lambda: os.getenv("VLLM_GPU_NIC_PCIE_MAPPING", ""),
@@ -2728,6 +2737,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_POOLING_PREPROCESSING_TIMEOUT_S",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
+        "VLLM_SHM_BUSY_SLEEP",
+        "VLLM_ROCM_BLOCKING_SYNC",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         "VLLM_IMAGE_FETCH_TIMEOUT",
         "VLLM_VIDEO_FETCH_TIMEOUT",

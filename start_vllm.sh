@@ -117,6 +117,16 @@ export NCCL_MIN_P2P_NCHANNELS="${NCCL_MIN_P2P_NCHANNELS:-1}"
 export HIP_FORCE_DEV_KERNARG="${HIP_FORCE_DEV_KERNARG:-1}"
 export SAFETENSORS_FAST_GPU="${SAFETENSORS_FAST_GPU:-1}"
 
+# ---- low CPU use -----------------------------------------------------------
+# ROCm 10 bug (ROCm/rocm-systems#12431): profiler registration leaves HSA signals
+# without a kernel event, so each worker spins one core forever, idle included.
+# Cost of the workaround: rocprofv3 records nothing; set 0 to profile.
+export HSA_TOOLS_DISABLE_REGISTER="${HSA_TOOLS_DISABLE_REGISTER:-1}"
+# Engine and workers sleep between steps instead of spinning on shared memory.
+export VLLM_SHM_BUSY_SLEEP="${VLLM_SHM_BUSY_SLEEP:-1}"
+# Workers sleep while the GPU computes instead of spinning in HIP.
+export VLLM_ROCM_BLOCKING_SYNC="${VLLM_ROCM_BLOCKING_SYNC:-1}"
+
 # ---- AITER: keep unified attention OFF -------------------------------------
 # gfx1201's AITER unified-attention Triton kernel needs 66048 B LDS vs the
 # 65536 B hardware limit at head_dim=256; it survives eager but crashes under

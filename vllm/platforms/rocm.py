@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import ctypes
 import importlib.metadata
 import os
 import platform
@@ -1027,6 +1028,11 @@ class RocmPlatform(Platform):
     def set_device(cls, device: torch.device) -> None:
         """Set the device for the current platform."""
         torch.cuda.set_device(device)
+        # 4 is hipDeviceScheduleBlockingSync, which torch does not expose.
+        if envs.VLLM_ROCM_BLOCKING_SYNC and (
+            err := ctypes.CDLL("libamdhip64.so.7").hipSetDeviceFlags(4)
+        ):
+            raise RuntimeError(f"hipSetDeviceFlags failed with error {err}")
 
     @classmethod
     def manual_seed_all(cls, seed: int) -> None:

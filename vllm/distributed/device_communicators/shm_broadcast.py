@@ -72,6 +72,8 @@ VLLM_RINGBUFFER_WARNING_INTERVAL = envs.VLLM_RINGBUFFER_WARNING_INTERVAL
 # written-flag. Bounds lost-notify recovery latency to ~5s while the periodic
 # wakeup stays negligible (one flag check per reader every 5s).
 SHM_READER_RECHECK_INTERVAL_MS = 5000
+# Longest single sleep of a busy reader with VLLM_SHM_BUSY_SLEEP.
+SHM_BUSY_SLEEP_MS = 1
 # How often a busy reader polls its notify socket. CONFLATE keeps one message,
 # but libzmq still queues an internal command per notification until the socket
 # is polled, so a reader that never goes idle would grow without bound.
@@ -210,7 +212,8 @@ class SpinCondition:
         """Wait for data on the shared memory buffer.
 
         Yields the scheduler then returns immediately if it has been less than
-        self.busy_loop_s since the last read.
+        self.busy_loop_s since the last read. With VLLM_SHM_BUSY_SLEEP, sleeps
+        for at most SHM_BUSY_SLEEP_MS instead.
 
         Otherwise, enters idle mode and awaits a socket ping for at most
         `timeout_ms` milliseconds, or indefinitely if timeout_ms is None.
@@ -218,9 +221,13 @@ class SpinCondition:
         assert self.is_reader, "Only readers can wait"
 
         current_time = time.monotonic()
-        if current_time <= self.last_read + self.busy_loop_s:
+        busy = current_time <= self.last_read + self.busy_loop_s
+        if busy and not envs.VLLM_SHM_BUSY_SLEEP:
             sched_yield()
         else:
+            if busy:
+                # Bounds the delay if the PUB socket drops a notification.
+                timeout_ms = SHM_BUSY_SLEEP_MS
             events = dict(self.poller.poll(timeout=timeout_ms))
 
             if self.read_cancel_socket in events:
@@ -921,7 +928,10 @@ class MessageQueue:
                 memory_fence()
                 if metadata_buffer[0] and not metadata_buffer[read_flag_idx]:
                     return
-                sched_yield()
+                if envs.VLLM_SHM_BUSY_SLEEP:
+                    self._spin_condition.wait(timeout_ms=SHM_BUSY_SLEEP_MS)
+                else:
+                    sched_yield()
 
     @contextmanager
     def acquire_read(
