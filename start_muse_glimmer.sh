@@ -28,4 +28,9 @@ EXTRA=()
 if [ "$DRAFT_TOKENS" -gt 0 ]; then
     EXTRA+=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$DRAFT_MODEL\",\"num_speculative_tokens\":$DRAFT_TOKENS}")
 fi
+# Capture a decode graph for every request count. vLLM's default grid skips 5, which
+# pads 5 requests to 6: 36 tokens, past the 32 the fast FP8 decode kernel takes.
+DECODE_SIZES="${DECODE_SIZES:-$(seq -s, "${MAX_NUM_SEQS:-8}")}"
+EXTRA+=("-cc.decode_cudagraph_capture_request_sizes=[$DECODE_SIZES]")
+
 exec "$HERE/start_vllm.sh" "${EXTRA[@]}" "$@"

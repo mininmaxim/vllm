@@ -252,7 +252,7 @@ def _native_supports(
 
 
 # Per-shape decode grid.x cap (ESDMAX_FP8_XBLOCKS), keyed by (N, K) weight shape.
-# Hardcoded for Qwen3.6-27B TP=2 on THIS card (R9700, gfx1201): each value is the
+# Hardcoded for TP=2 shapes on THIS card (R9700, gfx1201): each value is the
 # cap that minimised that shape's cold-DRAM GEMV time in the sweep. No single
 # constant suits every shape (the K=5120 shapes want ~10, the ntiles_n=40 shapes
 # want ~14), so the backend passes the per-shape value into the fused decode op.
@@ -263,6 +263,11 @@ _ESDMAX_XBLOCKS: dict[tuple[int, int], int] = {
     (7168, 5120): 8,    # attn_qkv
     (5120, 8704): 14,   # down_proj
     (5120, 3072): 14,   # out_proj
+    # Muse-Glimmer-1.5-30B-fp8 TP=2. attn_qkv (2304, 6656) is insensitive.
+    (19968, 6656): 16,  # gate_up_proj
+    (6656, 9984): 14,  # down_proj
+    (6656, 2048): 18,  # o_proj
+    (2048, 6656): 16,  # attn gate_proj
 }
 
 
